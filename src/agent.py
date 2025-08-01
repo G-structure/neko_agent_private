@@ -392,90 +392,119 @@ def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> 
 
     return marked_img
 
+class LatestOnly:
+    """A channel that always returns the latest value (for frames)."""
+    def __init__(self):
+        self._val = None
+        self._event = asyncio.Event()
+    def set(self, v):
+        self._val = v
+        self._event.set()
+    async def get(self):
+        await self._event.wait()
+        self._event.clear()
+        return self._val
+
+class Broker:
+    def __init__(self):
+        self.queues: dict[str, asyncio.Queue] = {}
+        self.latest: dict[str, LatestOnly] = {}
+        self.waiters: dict[str, asyncio.Future] = {}
+
+    def topic_queue(self, topic: str, maxsize: int = 64) -> asyncio.Queue:
+        q = self.queues.get(topic)
+        if not q:
+            q = self.queues[topic] = asyncio.Queue(maxsize=maxsize)
+        return q
+
+    def topic_latest(self, topic: str) -> LatestOnly:
+        ch = self.latest.get(topic)
+        if not ch:
+            ch = self.latest[topic] = LatestOnly()
+        return ch
+
+    def publish(self, msg: Dict[str, Any]) -> None:
+        ev = msg.get("event", "")
+        # Request/response matching for request() API (if used)
+        if (rid := msg.get("reply_to")) and (fut := self.waiters.pop(rid, None)):
+            if not fut.done():
+                fut.set_result(msg)
+            return
+        # Topic routing
+        if ev.startswith("signal/"):
+            if ev == "signal/video":
+                self.topic_latest("video").set(msg)
+            elif ev == "signal/candidate":
+                self.topic_queue("ice", maxsize=256).put_nowait(msg)
+            elif ev in {"signal/offer","signal/provide","signal/answer","signal/close"}:
+                self.topic_queue("control", maxsize=128).put_nowait(msg)
+            else:
+                self.topic_queue("signal", maxsize=128).put_nowait(msg)
+        elif ev.startswith("chat/"):
+            self.topic_queue("chat", maxsize=128).put_nowait(msg)
+        else:
+            self.topic_queue("misc", maxsize=128).put_nowait(msg)
+
 class Signaler:
-    """Manages WebSocket connections and signaling for the Neko agent.
-
-    This class provides methods for connecting to a WebSocket URL with
-    exponential backoff, and for sending/receiving JSON messages over the
-    established connection. It abstracts the underlying `websockets` library
-    for signaling purposes.
-    """
-    def __init__(self, url:str):
-        """Initializes the Signaler with the WebSocket URL.
-
-        :param url: The WebSocket URL to connect to (e.g., "wss://neko.example.com/api/ws?token=...").
-        :type url: str
-        """
+    def __init__(self, url: str, **wsopts):
         self.url = url
+        self.wsopts = dict(ping_interval=20, ping_timeout=20, max_queue=8, **wsopts)
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
+        self._reader: Optional[asyncio.Task] = None
+        self._sender: Optional[asyncio.Task] = None
+        self._sendq: asyncio.Queue = asyncio.Queue(maxsize=256)
+        self.broker = Broker()
+        self._closed = asyncio.Event()
 
-    async def connect_with_backoff(self) -> websockets.WebSocketClientProtocol:
-        """Establishes a WebSocket connection with exponential backoff.
-
-        This method attempts to connect to the `self.url`. If the connection
-        fails, it retries with an increasing delay, up to a maximum of 60 seconds,
-        plus a small random jitter to prevent thundering herd. It raises
-        `websockets.InvalidStatusCode` for authentication or fatal errors.
-
-        :raises websockets.InvalidStatusCode: If the WebSocket connection
-            fails due to an invalid status code (e.g., authentication error).
-        :returns: The established WebSocket client protocol.
-        :rtype: websockets.WebSocketClientProtocol
-        """
+    async def connect_with_backoff(self):
         backoff = 1
         while True:
             try:
-                self.ws = await websockets.connect(self.url,
-                                                   ping_interval=20,
-                                                   ping_timeout=10,
-                                                   max_queue=8)
-                logger.info(f"WebSocket connected to {self.url}")
-                return self.ws
-            except websockets.InvalidStatusCode as e:
-                logger.error("WS auth/fatal error: %s", e)
-                raise
+                self.ws = await websockets.connect(self.url, **self.wsopts)
+                self._reader = asyncio.create_task(self._read_loop())
+                self._sender = asyncio.create_task(self._send_loop())
+                self._closed.clear()
+                return self
             except Exception as e:
                 delay = min(backoff*2,60)
-                logger.error("WS connect error: %s — retry %ss", e, delay)
-                await asyncio.sleep(delay + random.uniform(0,delay*0.1))
+                await asyncio.sleep(delay)
                 backoff = delay
 
-    async def send(self, msg:Dict[str,Any]) -> None:
-        """Sends a JSON message over the WebSocket connection.
+    async def close(self):
+        for t in (self._reader, self._sender):
+            if t: t.cancel()
+        with contextlib.suppress(Exception):
+            if self.ws: await self.ws.close()
+        self._closed.set()
 
-        The message dictionary is serialized to a JSON string before sending.
+    async def _read_loop(self):
+        try:
+            while True:
+                raw = await self.ws.recv()  # only this task calls recv()
+                self.broker.publish(json.loads(raw))
+        except Exception:
+            pass
+        finally:
+            self._closed.set()
 
-        :param msg: The message dictionary to send.
-        :type msg: Dict[str,Any]
-        :raises websockets.ConnectionClosedOK: If the WebSocket connection is closed.
-        """
-        if not self.ws:
-            logger.error("Attempted to send on a closed or uninitialized WebSocket.")
-            return
-        await self.ws.send(json.dumps(msg))
+    async def _send_loop(self):
+        try:
+            while True:
+                msg = await self._sendq.get()
+                await self.ws.send(json.dumps(msg))
+        except Exception:
+            pass
 
-    async def recv(self, timeout:float=30) -> Dict[str,Any]:
-        """Receives and parses a JSON message from the WebSocket connection.
+    async def send(self, msg: Dict[str, Any]) -> None:
+        await self._sendq.put(msg)
 
-        This method waits for a message from the WebSocket, with an optional timeout.
-        The received data is expected to be a JSON string, which is then parsed
-        into a Python dictionary.
-
-        :param timeout: The maximum time in seconds to wait for a message. Defaults to 30.
-        :type timeout: float
-        :returns: The parsed message dictionary.
-        :rtype: Dict[str,Any]
-        :raises asyncio.TimeoutError: If no message is received within the specified timeout.
-        :raises json.JSONDecodeError: If the received data is not valid JSON.
-        :raises websockets.ConnectionClosedOK: If the WebSocket connection is closed.
-        """
-        if not self.ws:
-            logger.error("Attempted to receive on a closed or uninitialized WebSocket.")
-            # Depending on desired behavior, could raise an error or return an empty dict
-            raise RuntimeError("WebSocket not connected.")
-        async with asyncio.timeout(timeout):
-            data = await self.ws.recv()
-        return json.loads(data)
+    # Optional: request/response support for future use
+    async def request(self, msg: Dict[str, Any], timeout: float = 10.0) -> Dict[str, Any]:
+        rid = msg.setdefault("id", f"req-{asyncio.get_running_loop().time()}")
+        fut = asyncio.get_running_loop().create_future()
+        self.broker.waiters[rid] = fut
+        await self.send(msg)
+        return await asyncio.wait_for(fut, timeout)
 
 
 class FrameSource(ABC):
@@ -618,66 +647,130 @@ class WebRTCFrameSource(FrameSource):
 
 
 class LiteFrameSource(FrameSource):
-    """Frame source for WebSocket-lite mode streaming base64 images."""
+    """Frame source for WebSocket-lite mode streaming base64 images.
+
+    This implementation subscribes to the Signaler's "video" topic (latest-only)
+    and decodes PNG/JPEG frames into RGB `PIL.Image` objects. It validates image
+    integrity and maintains only the most recent frame in memory.
+
+    :ivar signaler: The Signaler providing brokered WebSocket messages.
+    :vartype signaler: Signaler
+    :ivar image: The latest decoded PIL image, or None if not yet available.
+    :vartype image: Optional[Image.Image]
+    :ivar first_frame: Event set when the first valid frame is received.
+    :vartype first_frame: asyncio.Event
+    :ivar _lock: Async lock protecting concurrent access to `image`.
+    :vartype _lock: asyncio.Lock
+    :ivar _task: Background task consuming frames from the broker channel.
+    :vartype _task: Optional[asyncio.Task]
+    """
 
     def __init__(self, signaler: Signaler) -> None:
         self.signaler = signaler
         self.image: Optional[Image.Image] = None
-        self._running = False
+        self.first_frame = asyncio.Event()
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
+        self._running = False
 
     async def start(self, *args: Any) -> None:
+        """Starts the lite frame consumer task.
+
+        :param args: Unused placeholder to match FrameSource interface.
+        """
+        if self._task:
+            await self.stop()
         self._running = True
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
+        """Stops the lite frame consumer task and clears the latest image."""
         self._running = False
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        async with self._lock:
+            self.image = None
+            self.first_frame.clear()
 
     async def _run(self) -> None:
-        while self._running and self.signaler.ws:
-            try:
-                msg = await self.signaler.recv()
-            except Exception:
-                break
-            if msg.get("event") == "signal/video":
+        """Background loop: consume latest-only video messages and decode."""
+        # Latest-only channel published by the broker (set by the single WS reader).
+        ch = self.signaler.broker.topic_latest("video")
+        try:
+            while self._running and self.signaler.ws:
+                msg = await ch.get()  # always returns the most recent message
+                if msg.get("event") != "signal/video":
+                    continue
                 data = msg.get("data")
                 if not data:
                     continue
-                try:
-                    # Validate and decode base64 data
-                    img_bytes = base64.b64decode(data, validate=True)
 
-                    # Check for valid image headers
-                    if not img_bytes.startswith(b"\x89PNG") and not img_bytes.startswith(b"\xff\xd8\xff"):
-                        logger.warning("Bad image header, skipping frame")
-                        continue
+                img = self._decode_frame_base64(data)
+                if img is None:
+                    continue
 
-                    # Open and verify image integrity
-                    img = Image.open(io.BytesIO(img_bytes))
-                    img.verify()  # Ensure full file integrity
+                # Basic sanity check on dimensions
+                w, h = img.size
+                if w <= 0 or h <= 0 or w > 8192 or h > 8192:
+                    logger.warning("Lite frame size %dx%d outside reasonable bounds, skipping", w, h)
+                    continue
 
-                    # Re-open after verify (PIL requirement)
-                    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                async with self._lock:
+                    self.image = img
+                    if not self.first_frame.is_set():
+                        self.first_frame.set()
+                frames_received.inc()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.warning("LiteFrameSource consumer exiting: %s", e)
 
-                    # Validate image dimensions
-                    w, h = img.size
-                    if w <= 0 or h <= 0:
-                        logger.warning("Invalid image dimensions: %dx%d, skipping frame", w, h)
-                        continue
+    def _decode_frame_base64(self, data: str) -> Optional[Image.Image]:
+        """Decodes a base64 PNG/JPEG into an RGB PIL Image with validation.
 
-                    async with self._lock:
-                        self.image = img
-                    frames_received.inc()
-                except Exception as e:
-                    logger.warning("Failed to decode lite frame: %s", e)
+        :param data: Base64-encoded PNG or JPEG bytes.
+        :type data: str
+        :returns: Validated RGB image, or None on failure.
+        :rtype: Optional[Image.Image]
+        """
+        try:
+            img_bytes = base64.b64decode(data, validate=True)
+
+            # Quick header check to filter obvious garbage.
+            if not (img_bytes.startswith(b"\x89PNG") or img_bytes.startswith(b"\xff\xd8\xff")):
+                logger.warning("Lite frame: bad image header, skipping")
+                return None
+
+            bio = io.BytesIO(img_bytes)
+
+            # Verify integrity (opens header-only, then requires re-open to load pixels)
+            _probe = Image.open(bio)
+            _probe.verify()
+
+            # Re-open for pixel data; normalize to RGB and fix EXIF orientation (if present).
+            bio2 = io.BytesIO(img_bytes)
+            img = Image.open(bio2)
+            try:
+                from PIL import ImageOps  # local import to avoid changing global imports
+                img = ImageOps.exif_transpose(img)
+            except Exception:
+                # If ImageOps unavailable or EXIF missing, proceed without transpose.
+                pass
+
+            return img.convert("RGB")
+        except Exception as e:
+            logger.warning("Failed to decode lite frame: %s", e)
+            return None
 
     async def get(self) -> Optional[Image.Image]:
+        """Returns a copy of the most recent image, if available.
+
+        :returns: Latest RGB image copy, or None if no frame received yet.
+        :rtype: Optional[Image.Image]
+        """
         async with self._lock:
             return self.image.copy() if self.image else None
 
@@ -716,17 +809,15 @@ class NekoAgent:
     :vartype shutdown: asyncio.Event
     :ivar loop: The asyncio event loop.
     :vartype loop: asyncio.AbstractEventLoop
-    :ivar ice_task: The asyncio task for consuming remote ICE candidates.
-    :vartype ice_task: Optional[asyncio.Task]
     :ivar sys_prompt: The system prompt for the AI model, dynamically formatted.
     :vartype sys_prompt: str
     """
-    def __init__(self, model, processor, ws_url:str,
-                 nav_task:str, nav_mode:str,
-                 max_steps:int=MAX_STEPS,
-                 refinement_steps:int=REFINEMENT_STEPS,
-                 metrics_port:int=DEFAULT_METRIC_PORT,
-                 audio:bool=AUDIO_DEFAULT):
+    def __init__(self, model, processor, ws_url: str,
+                 nav_task: str, nav_mode: str,
+                 max_steps: int = MAX_STEPS,
+                 refinement_steps: int = REFINEMENT_STEPS,
+                 metrics_port: int = DEFAULT_METRIC_PORT,
+                 audio: bool = AUDIO_DEFAULT):
         """Initializes the NekoAgent with necessary components and configurations.
 
         :param model: The loaded multimodal AI model for generating actions.
@@ -753,26 +844,27 @@ class NekoAgent:
             in the WebRTC connection. Defaults to `AUDIO_DEFAULT`.
         :type audio: bool
         """
-        self.signaler   = Signaler(ws_url)
+        self.signaler = Signaler(ws_url)
         self.frame_source: Optional[FrameSource] = None
-        self.nav_task   = nav_task
-        self.nav_mode   = nav_mode
-        self.max_steps  = max_steps
+        self.nav_task = nav_task
+        self.nav_mode = nav_mode
+        self.max_steps = max_steps
         self.refinement_steps = refinement_steps
-        self.audio      = audio
-        self.model      = model
-        self.processor  = processor
-        self.run_id     = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
-        self.pc:Optional[RTCPeerConnection] = None
-        self.shutdown   = asyncio.Event()
-        self.chat_queue = asyncio.Queue()
-        self.loop       = asyncio.get_event_loop()
-        self.ice_task   = None
-        self.is_lite    = False
+        self.audio = audio
+        self.model = model
+        self.processor = processor
+        self.run_id = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
+        self.pc: Optional[RTCPeerConnection] = None
+        self.shutdown = asyncio.Event()
+        self.loop = asyncio.get_event_loop()
+        self.is_lite = False
+
+        # TaskGroup handle for per-connection consumers
+        self._tg: Optional[asyncio.TaskGroup] = None
 
         self.sys_prompt = _NAV_SYSTEM.format(
             _APP=self.nav_mode,
-            _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode]
+            _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode],
         )
         start_http_server(metrics_port)
 
@@ -788,72 +880,66 @@ class NekoAgent:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, self.shutdown.set)
-        #TODO: Fix chating with agent
-        # start chat consumer
-        self.chat_task = asyncio.create_task(self._consume_chat())
+
         while not self.shutdown.is_set():
             reconnects.inc()
             try:
-                async with await self.signaler.connect_with_backoff() as ws:
-                    self.signaler.ws = ws
-                    await self.signaler.send({"event":"control/request_host"})
-                    await self._setup_media()
+                # Establish WS, start single reader/sender inside Signaler
+                await self.signaler.connect_with_backoff()
+
+                # Initial control plane requests
+                await self.signaler.send({"event": "control/request_host"})
+                await self._setup_media()  # decides lite vs WebRTC, sets frame_source
+
+                # Start per-topic consumers and the main navigation loop
+                async with asyncio.TaskGroup() as tg:
+                    self._tg = tg
+                    # Consumers (chat, ICE, control, frames for lite) are internal tasks
+                    tg.create_task(self._consume_chat_topic())
                     if not self.is_lite:
-                        self.ice_task = asyncio.create_task(self._consume_remote_ice())
-                    try:
-                        await self._main_loop()
-                    finally:
-                        if self.ice_task:
-                            self.ice_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await self.ice_task
+                        tg.create_task(self._consume_ice_topic())
+                        tg.create_task(self._consume_control_topic())
+                    else:
+                        tg.create_task(self._consume_video_lite_topic())
+                    # Main navigation loop
+                    tg.create_task(self._main_loop())
             except Exception as e:
                 logger.error(json.dumps({
-                    "phase":"connect","run":self.run_id,"msg":f"WS/RTC error: {e}"
+                    "phase": "connect", "run": self.run_id, "msg": f"WS/RTC error: {e}"
                 }))
             finally:
                 await self._cleanup()
 
-# TODO: WebRTC not setting up correctly.
-# Why do we ignore the info from "system/init"?
-# Is the test neko server returning the correct ICE Candidates and are we able to fetch them with `ice_servers_payload`?
-# Make sure the WebRTC setup flow is correct, webrtc is working in the webapp so it must be possible to establish connection
-# with the python agent we have here.
     async def _setup_media(self) -> None:
         """Sets up media streaming with the Neko server (WebRTC or lite)."""
-        req = {
-            "video": {"width": 1280, "height": 720, "frameRate": 30}
-        }
+        req = {"video": {"width": 1280, "height": 720, "frameRate": 30}}
         if self.audio:
             req["audio"] = {}
+
         logger.info("Sending signal/request with payload: %r", req)
-        await self.signaler.send({"event":"signal/request","payload":req})
+        await self.signaler.send({"event": "signal/request", "payload": req})
         await self.signaler.send({"event": "session/watch", "payload": {"id": "main"}})
 
+        # Wait for an offer/provide message from the control topic.
+        control_q = self.signaler.broker.topic_queue("control", maxsize=64)
         offer_msg = None
-        buffered_candidates = []
         while not offer_msg:
-            msg = await self.signaler.recv()
-            ev  = msg.get("event")
+            msg = await control_q.get()
+            ev = msg.get("event")
             if ev in ("signal/offer", "signal/provide"):
                 offer_msg = msg
-            elif ev == "signal/candidate":
-                logger.info("Buffering early ICE candidate.")
-                buffered_candidates.append(msg)
-            else:
-                logger.info("Ignoring event during setup: %s", ev)
 
         payload = offer_msg.get("payload", offer_msg)
 
-        # TODO: Test this
-        # Fallback to grab frames over websockets if neko is in lite mode
+        # Lite mode: image streaming over WS
         self.is_lite = bool(offer_msg.get("lite") or payload.get("lite"))
         if self.is_lite:
             logger.info("Lite/WebSocket mode detected: using WebSocket image streaming.")
-            self.frame_source = LiteFrameSource(self.signaler)
+            self.frame_source = LiteFrameSource(self.signaler)  # will use broker topic "video"
             await self.frame_source.start()
             return
 
+        # WebRTC mode
         ice_payload = (
             payload.get("ice")
             or payload.get("iceservers")
@@ -865,17 +951,16 @@ class NekoAgent:
 
         ice_servers = [
             RTCIceServer(
-                urls= srv.get("urls") or srv.get("url"),
+                urls=srv.get("urls") or srv.get("url"),
                 username=srv.get("username"),
                 credential=srv.get("credential"),
             )
             for srv in ice_payload
         ]
-
+        # Always add default STUN; append optional TURN
         ice_servers.append(RTCIceServer(urls=[NEKO_STUN_URL]))
         if NEKO_TURN_URL:
             ice_servers.append(RTCIceServer(
-                #TODO: hack for current usecase make more generic
                 urls=[NEKO_TURN_URL + "?transport=tcp"],
                 username=NEKO_TURN_USER,
                 credential=NEKO_TURN_PASS,
@@ -886,60 +971,101 @@ class NekoAgent:
         self.pc = pc
         self.frame_source = WebRTCFrameSource()
 
-        # Setup event listeners
-        pc.on("iceconnectionstatechange", lambda: logger.info(f"iceConnectionState → {pc.iceConnectionState}"))
-        pc.on("connectionstatechange", lambda: logger.info(f"connectionState → {pc.connectionState}"))
-        pc.on("icecandidate", lambda c: asyncio.create_task(self._on_ice(c)))
-        pc.on("track", lambda t: asyncio.create_task(self._on_track(t)))
+        # aiortc event handlers (decorator style)
+        @pc.on("iceconnectionstatechange")
+        def _on_ics():
+            logger.info("iceConnectionState -> %s", pc.iceConnectionState)
+
+        @pc.on("connectionstatechange")
+        def _on_cs():
+            logger.info("connectionState -> %s", pc.connectionState)
+
+        @pc.on("icecandidate")
+        async def _on_ic(cand):
+            await self._on_ice(cand)
+
+        @pc.on("track")
+        async def _on_tr(track):
+            await self._on_track(track)
 
         await pc.setRemoteDescription(
-            RTCSessionDescription(sdp=payload["sdp"], type=payload.get("type","offer"))
+            RTCSessionDescription(sdp=payload["sdp"], type=payload.get("type", "offer"))
         )
 
-        # Process buffered candidates now that remote description is set
-        for cand_msg in buffered_candidates:
-            ice = self._parse_remote_candidate(cand_msg["payload"])
-            if ice and self.pc:
-                try:
-                    await self.pc.addIceCandidate(ice)
-                    logger.info("\u2705 Added buffered ICE candidate")
-                except Exception as e:
-                    logger.warning("\u26a0\ufe0f addIceCandidate (buffered) failed: %s", e)
-
-
+        # Create and send answer
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
         await self.signaler.send({
-            "event":"signal/answer",
-            "payload":{"sdp":pc.localDescription.sdp,"type":pc.localDescription.type}
+            "event": "signal/answer",
+            "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
         })
 
-    # TODO: The WebRTC connection is still not fully reliable. We should monitor connectionState and ICE state closely here.
-    async def _consume_remote_ice(self) -> None:
-        """Asynchronously consumes remote ICE candidates from the WebSocket.
+    async def _consume_control_topic(self) -> None:
+        """Consumes control-plane signaling (offer/answer/close) from the broker."""
+        q = self.signaler.broker.topic_queue("control", maxsize=64)
+        try:
+            while not self.shutdown.is_set():
+                msg = await q.get()
+                ev = msg.get("event")
+                if ev == "signal/close":
+                    logger.info("Received remote close; signalling shutdown.")
+                    self.shutdown.set()
+        except asyncio.CancelledError:
+            pass
 
-        This internal method continuously listens for "signal/candidate"
-        messages on the WebSocket. Upon receiving a candidate, it constructs
-        an `RTCIceCandidate` object and adds it to the `RTCPeerConnection`.
-        The loop breaks if a "signal/close" message is received or the agent
-        is shutting down.
-        """
-        while self.signaler.ws and not self.shutdown.is_set():
-            try:
-                msg = await self.signaler.recv(timeout=60)
-            except asyncio.TimeoutError:
-                continue
+    async def _consume_ice_topic(self) -> None:
+        """Consumes remote ICE candidates from the broker and adds to RTCPeerConnection."""
+        q = self.signaler.broker.topic_queue("ice", maxsize=256)
+        try:
+            while not self.shutdown.is_set():
+                msg = await q.get()
+                if msg.get("event") == "signal/candidate":
+                    ice = self._parse_remote_candidate(msg.get("payload") or {})
+                    if ice and self.pc:
+                        try:
+                            await self.pc.addIceCandidate(ice)
+                            logger.info("Added ICE candidate")
+                        except Exception as e:
+                            logger.warning("addIceCandidate failed: %s", e)
+        except asyncio.CancelledError:
+            pass
 
-            if msg.get("event") == "signal/candidate":
-                ice = self._parse_remote_candidate(msg["payload"]) # Use the helper
-                if ice and self.pc:
-                    try:
-                        await self.pc.addIceCandidate(ice)
-                        logger.info("\u2705 Added ICE candidate")
-                    except Exception as e:
-                        logger.warning("\u26a0\ufe0f addIceCandidate failed: %s", e)
-            elif msg.get("event") == "signal/close":
-                break
+    async def _consume_chat_topic(self) -> None:
+        """Consumes chat messages from the broker and updates the nav task."""
+        q = self.signaler.broker.topic_queue("chat", maxsize=128)
+        try:
+            while not self.shutdown.is_set():
+                msg = await q.get()
+                payload = msg.get("payload", {})
+                task_update = None
+                content = payload.get("content")
+                if isinstance(content, dict):
+                    task_update = content.get("text")
+                elif isinstance(content, str):
+                    task_update = content
+                if not task_update:
+                    task_update = payload.get("text") or payload.get("message")
+                if task_update and isinstance(task_update, str):
+                    logger.info(f"Chat update received: {task_update}")
+                    self.nav_task = task_update
+        except asyncio.CancelledError:
+            pass
+
+    async def _consume_video_lite_topic(self) -> None:
+        """Consumes lite-mode video frames (base64 PNG/JPEG) via latest-only broker channel."""
+        ch = self.signaler.broker.topic_latest("video")
+        try:
+            while not self.shutdown.is_set():
+                msg = await ch.get()
+                data = msg.get("data")
+                if not data:
+                    continue
+                # The LiteFrameSource._run already decodes; keep this here if you
+                # ever switch to fully broker-driven decoding.
+                # For now, LiteFrameSource handles frames and updates its internal image.
+                pass
+        except asyncio.CancelledError:
+            pass
 
     async def _main_loop(self) -> None:
         """Executes the main navigation loop of the agent.
@@ -951,7 +1077,7 @@ class NekoAgent:
         to shut down, or an "ANSWER" action is generated, indicating
         task completion.
         """
-        history: List[Dict[str,Any]] = []
+        history: List[Dict[str, Any]] = []
         step = 0
         while not self.shutdown.is_set() and step < self.max_steps:
             navigation_steps.inc()
@@ -962,7 +1088,7 @@ class NekoAgent:
             if img is None:
                 await asyncio.sleep(0.01)
                 continue
-            #TODO: We need to account for resize in action position such as click
+            # NOTE: click coords must eventually account for resize scale
             img = resize_and_validate_image(img)
             act = await self._navigate_once(img, history, step)
             if not act or act.get("action") == "ANSWER":
@@ -970,7 +1096,7 @@ class NekoAgent:
             history.append(act)
             step += 1
             await asyncio.sleep(0.01)
-        logger.info(json.dumps({"phase":"complete","run":self.run_id,"steps":step}))
+        logger.info(json.dumps({"phase": "complete", "run": self.run_id, "steps": step}))
 
     def _crop_image(self, image: Image.Image, click_xy: Tuple[float, float], crop_factor: float = 0.5) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
         """Crops the image around the click point."""
@@ -987,7 +1113,7 @@ class NekoAgent:
         cropped_image = image.crop(crop_box)
         return cropped_image, crop_box
 
-    async def _navigate_once(self, img:Image.Image, history:List[Dict[str,Any]], step:int) -> Optional[Dict[str,Any]]:
+    async def _navigate_once(self, img: Image.Image, history: List[Dict[str, Any]], step: int) -> Optional[Dict[str, Any]]:
         """Performs a single navigation step, involving AI inference and action.
         This internal method constructs the prompt for the AI model using
         the current screen image, task, and action history. It then runs
@@ -1014,17 +1140,19 @@ class NekoAgent:
 
         for i in range(self.refinement_steps):
             content: List[Dict[str, Any]] = [
-                {"type":"text","text":self.sys_prompt},
-                {"type":"text","text":f"Task: {self.nav_task}"},
+                {"type": "text", "text": self.sys_prompt},
+                {"type": "text", "text": f"Task: {self.nav_task}"},
             ]
             if history:
-                content.append({"type":"text","text":f"Action history: {json.dumps(history)}"})
-            content.append({"type":"image","image":current_img,
-                            "size":{"shortest_edge":SIZE_SHORTEST_EDGE,"longest_edge":SIZE_LONGEST_EDGE}})
-            msgs = [{"role":"user","content":content}]
-            text   = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-            inputs = self.processor(text=[text], images=[current_img], videos=None,
-                                    padding=True, return_tensors="pt").to(self.model.device)
+                content.append({"type": "text", "text": f"Action history: {json.dumps(history)}"})
+            content.append({"type": "image", "image": current_img,
+                            "size": {"shortest_edge": SIZE_SHORTEST_EDGE, "longest_edge": SIZE_LONGEST_EDGE}})
+            msgs = [{"role": "user", "content": content}]
+            text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            inputs = self.processor(
+                text=[text], images=[current_img], videos=None,
+                padding=True, return_tensors="pt"
+            ).to(self.model.device)
 
             future = self.loop.run_in_executor(None, lambda: self.model.generate(**inputs, max_new_tokens=128))
             try:
@@ -1032,19 +1160,18 @@ class NekoAgent:
                     gen = await asyncio.wait_for(future, timeout=30.0)
             except asyncio.TimeoutError:
                 future.cancel()
-                logger.error(json.dumps({"phase":"inference","run":self.run_id,"step":step,"msg":"timeout"}))
+                logger.error(json.dumps({"phase": "inference", "run": self.run_id, "step": step, "msg": "timeout"}))
                 parse_errors.inc()
                 return None
 
-            out_ids     = [o[len(i):] for o,i in zip(gen, inputs.input_ids)]
-            raw_output  = self.processor.batch_decode(out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
+            out_ids = [o[len(i):] for o, i in zip(gen, inputs.input_ids)]
+            raw_output = self.processor.batch_decode(out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
             act = safe_parse_action(raw_output, nav_mode=self.nav_mode)
 
             if not (act and act.get("action") == "CLICK" and act.get("x") is not None and act.get("y") is not None):
                 break
 
             click_x, click_y = act["x"], act["y"]
-
             crop_left, crop_top, _, _ = crop_box
             crop_width = crop_box[2] - crop_box[0]
             crop_height = crop_box[3] - crop_box[1]
@@ -1060,14 +1187,14 @@ class NekoAgent:
             if i < self.refinement_steps - 1:
                 current_img, crop_box = self._crop_image(original_img, (final_x, final_y))
                 logger.info(json.dumps({
-                    "phase":"refine", "run":self.run_id, "step":step, "refinement": i,
+                    "phase": "refine", "run": self.run_id, "step": step, "refinement": i,
                     "msg": f"Refining coordinates. New crop box: {crop_box}"
                 }))
 
-        logger.info(json.dumps({"phase":"navigate","run":self.run_id,"step":step,"raw":raw_output}))
+        logger.info(json.dumps({"phase": "navigate", "run": self.run_id, "step": step, "raw": raw_output}))
         typ = act["action"] if act and act["action"] in ALLOWED_ACTIONS else "UNSUPPORTED"
         actions_executed.labels(action_type=typ).inc()
-        logger.info(json.dumps({"phase":"navigate","run":self.run_id,"step":step,"action":act}))
+        logger.info(json.dumps({"phase": "navigate", "run": self.run_id, "step": step, "action": act}))
 
         if act and CLICK_SAVE_PATH:
             try:
@@ -1085,7 +1212,7 @@ class NekoAgent:
             await self._execute_action(act, original_img.size)
         return act
 
-    async def _execute_action(self, action:Dict[str,Any], size:Tuple[int,int]) -> None:
+    async def _execute_action(self, action: Dict[str, Any], size: Tuple[int, int]) -> None:
         """Executes a given action by sending control commands via WebSocket.
 
         This internal method translates a structured action dictionary
@@ -1099,78 +1226,53 @@ class NekoAgent:
             to scale and clamp coordinates.
         :type size: Tuple[int,int]
         """
-        typ,val,pos = action.get("action"), action.get("value"), action.get("position")
+        typ, val, pos = action.get("action"), action.get("value"), action.get("position")
+
         def xy(pt):
-            x,y = int(pt[0]*size[0]), int(pt[1]*size[1])
-            return clamp_xy(x,y,size)
-        if typ in ("CLICK","TAP","SELECT","HOVER") and isinstance(pos,list) and len(pos)==2:
-            x,y = xy(pos)
-            await self.signaler.send({"event":"control/move","payload":{"x":x,"y":y}})
-            if typ in ("CLICK","TAP"):
-                await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"down"}})
-                await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"up"}})
-        elif typ=="INPUT" and val and isinstance(pos,list) and len(pos)==2:
-            x,y = xy(pos)
-            await self.signaler.send({"event":"control/move","payload":{"x":x,"y":y}})
-            await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"down"}})
-            await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"up"}})
+            x, y = int(pt[0] * size[0]), int(pt[1] * size[1])
+            return clamp_xy(x, y, size)
+
+        if typ in ("CLICK", "TAP", "SELECT", "HOVER") and isinstance(pos, list) and len(pos) == 2:
+            x, y = xy(pos)
+            await self.signaler.send({"event": "control/move", "payload": {"x": x, "y": y}})
+            if typ in ("CLICK", "TAP"):
+                await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
+                await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
+        elif typ == "INPUT" and val and isinstance(pos, list) and len(pos) == 2:
+            x, y = xy(pos)
+            await self.signaler.send({"event": "control/move", "payload": {"x": x, "y": y}})
+            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
+            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
             for ch in str(val):
                 code = ord(ch.upper())
-                await self.signaler.send({"event":"control/key","payload":{"key":ch,"code":code,"state":"down"}})
-                await self.signaler.send({"event":"control/key","payload":{"key":ch,"code":code,"state":"up"}})
-        elif typ=="ENTER":
-            for s in ({"key":"Enter","code":13,"state":"down"},{"key":"Enter","code":13,"state":"up"}):
-                await self.signaler.send({"event":"control/key","payload":s})
-        elif typ=="SCROLL" and val:
-            await self.signaler.send({"event":"control/scroll","payload":{"direction":val}})
-        elif typ=="SWIPE" and isinstance(pos,list) and len(pos)==2:
-            (x1,y1),(x2,y2) = xy(pos[0]),xy(pos[1])
-            await self.signaler.send({"event":"control/move","payload":{"x":x1,"y":y1}})
-            await self.signaler.send({"event":"control/mouse","payload":{"button":"left","state":"down"}})
-            await self.signaler.send({"event":"control/move","payload":{"x":x2,"y":y2}})
-            await self.signaler.send({"event":"control/mouse","payload":{"button":"left","state":"up"}})
-        elif typ=="SELECT_TEXT" and isinstance(pos,list) and len(pos)==2:
-            (x1,y1),(x2,y2) = xy(pos[0]),xy(pos[1])
-            await self.signaler.send({"event":"control/move","payload":{"x":x1,"y":y1}})
-            await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"down"}})
-            await self.signaler.send({"event":"control/move","payload":{"x":x2,"y":y2}})
-            await self.signaler.send({"event":"control/click","payload":{"button":"left","state":"up"}})
-        elif typ=="COPY":
+                await self.signaler.send({"event": "control/key", "payload": {"key": ch, "code": code, "state": "down"}})
+                await self.signaler.send({"event": "control/key", "payload": {"key": ch, "code": code, "state": "up"}})
+        elif typ == "ENTER":
+            for s in ({"key": "Enter", "code": 13, "state": "down"}, {"key": "Enter", "code": 13, "state": "up"}):
+                await self.signaler.send({"event": "control/key", "payload": s})
+        elif typ == "SCROLL" and val:
+            await self.signaler.send({"event": "control/scroll", "payload": {"direction": val}})
+        elif typ == "SWIPE" and isinstance(pos, list) and len(pos) == 2:
+            (x1, y1), (x2, y2) = xy(pos[0]), xy(pos[1])
+            await self.signaler.send({"event": "control/move", "payload": {"x": x1, "y": y1}})
+            await self.signaler.send({"event": "control/mouse", "payload": {"button": "left", "state": "down"}})
+            await self.signaler.send({"event": "control/move", "payload": {"x": x2, "y": y2}})
+            await self.signaler.send({"event": "control/mouse", "payload": {"button": "left", "state": "up"}})
+        elif typ == "SELECT_TEXT" and isinstance(pos, list) and len(pos) == 2:
+            (x1, y1), (x2, y2) = xy(pos[0]), xy(pos[1])
+            await self.signaler.send({"event": "control/move", "payload": {"x": x1, "y": y1}})
+            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
+            await self.signaler.send({"event": "control/move", "payload": {"x": x2, "y": y2}})
+            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
+        elif typ == "COPY":
             logger.info("[COPY] to clipboard: %r", val)
-            for k in (("Control",17),("c",67)):
-                await self.signaler.send({"event":"control/key","payload":{"key":k[0],"code":k[1],"state":"down"}})
-                await self.signaler.send({"event":"control/key","payload":{"key":k[0],"code":k[1],"state":"up"}})
-        elif typ=="ANSWER":
+            for k in (("Control", 17), ("c", 67)):
+                await self.signaler.send({"event": "control/key", "payload": {"key": k[0], "code": k[1], "state": "down"}})
+                await self.signaler.send({"event": "control/key", "payload": {"key": k[0], "code": k[1], "state": "up"}})
+        elif typ == "ANSWER":
             logger.info("[ANSWER] %r", val)
         else:
             logger.warning("Unsupported action: %r", action)
-
-    #TODO: fix chat consumer
-    async def _consume_chat(self):
-        """Consume incoming chat messages and update the task."""
-        try:
-            while not self.shutdown.is_set():
-                msg = await self.signaler.recv()
-                if msg.get("event") == "chat/message":
-                    payload = msg.get("payload", {})
-                    task_update = None
-
-                    # Case 1 & 2: Extract from `payload.content` which can be a string or a dict
-                    content = payload.get("content")
-                    if isinstance(content, dict):
-                        task_update = content.get("text")  # `content: {"text": "..."}`
-                    elif isinstance(content, str):
-                        task_update = content              # `content: "..."`
-
-                    # Case 3 & 4: Fallback to other keys if content is not present/valid
-                    if not task_update:
-                        task_update = payload.get("text") or payload.get("message")
-
-                    if task_update and isinstance(task_update, str):
-                        logger.info(f"Chat update received: {task_update}")
-                        self.nav_task = task_update
-        except asyncio.CancelledError:
-            pass
 
     async def _on_ice(self, cand: RTCIceCandidate) -> None:
         """Handles the generation of local ICE candidates and sends them
@@ -1186,14 +1288,14 @@ class NekoAgent:
         """
         if not cand or not self.signaler.ws:
             return
-        logger.info("SENDING local ICE candidate → %s", cand)
+        logger.info("SENDING local ICE candidate -> %s", cand)
         await self.signaler.send({
             "event": "signal/candidate",
             "payload": {
                 "candidate": cand.candidate,
                 "sdpMid": cand.sdpMid,
-                "sdpMLineIndex": cand.sdpMLineIndex
-            }
+                "sdpMLineIndex": cand.sdpMLineIndex,
+            },
         })
 
     async def _cleanup(self) -> None:
@@ -1203,18 +1305,30 @@ class NekoAgent:
         `RTCPeerConnection`, stop any active tracks (e.g., video frames),
         and close the WebSocket connection.
         """
+        # Cancel per-connection TaskGroup (if any)
+        if self._tg is not None:
+            self._tg = None  # TaskGroup auto-cancels on exit paths above
+
+        # Close WebRTC
         if self.pc:
-            await self.pc.close()
+            with contextlib.suppress(Exception):
+                await self.pc.close()
             for s in self.pc.getSenders():
-                if s.track: # Check if track exists before stopping
-                    await s.track.stop()
+                if getattr(s, "track", None):
+                    with contextlib.suppress(Exception):
+                        await s.track.stop()
             self.pc = None
-        if self.signaler.ws:
-            await self.signaler.ws.close()
+
+        # Stop frame source
         if self.frame_source:
-            await self.frame_source.stop()
-        if hasattr(self, 'chat_task'):
-            self.chat_task.cancel()       # stop chat consumer
+            with contextlib.suppress(Exception):
+                await self.frame_source.stop()
+            self.frame_source = None
+
+        # Close WS last
+        if self.signaler.ws:
+            with contextlib.suppress(Exception):
+                await self.signaler.close()
 
     async def _on_track(self, track: VideoStreamTrack) -> None:
         """Handles incoming media tracks from the WebRTC PeerConnection.
@@ -1222,13 +1336,12 @@ class NekoAgent:
         This internal method is called as a callback when a new media track
         is received via WebRTC. If the track is a video track, it updates
         the active :class:`WebRTCFrameSource` to begin processing frames from
-        this track. Other
-        track kinds are currently ignored.
+        this track. Other track kinds are currently ignored.
 
         :param track: The incoming `MediaStreamTrack` object.
         :type track: VideoStreamTrack
         """
-        logger.info(f"RTC: Received track: kind={track.kind}, id={track.id}")
+        logger.info(f"RTC: Received track: kind={track.kind}, id={getattr(track, 'id', 'unknown')}")
         if track.kind == "video" and isinstance(self.frame_source, WebRTCFrameSource):
             await self.frame_source.start(track)
         else:
@@ -1236,14 +1349,11 @@ class NekoAgent:
 
     def _parse_remote_candidate(self, payload: Dict[str, Any]) -> Optional[RTCIceCandidate]:
         """Parses an ICE candidate from a WebSocket message payload."""
-        cand_str = payload.get("candidate")
+        cand_str = (payload or {}).get("candidate")
         if not cand_str:
             return None
-
-        # The candidate_from_sdp helper expects the raw value, without the "candidate:" prefix.
         if cand_str.startswith("candidate:"):
             cand_str = cand_str.split(":", 1)[1]
-
         ice = candidate_from_sdp(cand_str)
         ice.sdpMid = payload.get("sdpMid")
         ice.sdpMLineIndex = payload.get("sdpMLineIndex")

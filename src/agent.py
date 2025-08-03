@@ -582,6 +582,7 @@ class WebRTCFrameSource(FrameSource):
         async with self.lock:
             self.image = None
 
+#TODO we should rework this
     async def _reader(self, track: VideoStreamTrack) -> None:
         """Internal asynchronous loop for reading frames from the track.
 

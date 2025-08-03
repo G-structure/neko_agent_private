@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import time
 import torch
 import websockets
+import tempfile
 import requests
 import base64
 import io
@@ -242,25 +243,53 @@ def pil_from_frame(frame):
         logger.error(f"Failed to convert frame to PIL image: {e}")
         raise ValueError(f"Frame conversion failed: {e}") from e
 
-def save_atomic(img, path):
-    """Save image atomically to prevent truncated files.
+#TODO write pytests for function save_atomic
+def save_atomic(img: Image.Image, path: str) -> None:
+    """Atomically save a PIL Image to the specified path.
 
-    This function saves an image to a temporary file first, then
-    atomically moves it to the target path.
+    This function writes the image out to a temporary file in the same
+    directory, flushes and fsyncs the data to disk, then atomically
+    replaces the target file. On success it logs a debug message; on
+    failure it logs an error (with full stack trace) and cleans up.
 
-    :param img: The PIL Image to save.
-    :param path: The target path to save the image to.
+    :param img: The Pillow Image to save.
+    :type img: Image.Image
+    :param path: The target filesystem path to save the image.
+    :type path: str
+    :returns: None
+    :rtype: None
     """
-    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+    target_dir = os.path.dirname(path) or os.getcwd()
+    # create a temp file in the same dir so os.replace stays atomic
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        suffix=".tmp",
+        prefix=os.path.basename(path) + ".",
+        dir=target_dir,
+        delete=False,
+    ) as tf:
+        tmp_path = tf.name
+        img.save(tf, format="PNG")
+        tf.flush()
+        os.fsync(tf.fileno())
+
     try:
-        img.save(tmp, format="PNG")
-        os.replace(tmp, path)  # atomic on POSIX
-        logger.info(f"Saved frame atomically to {path}")
+        os.replace(tmp_path, path)
+        # ensure the directory entry is persisted
+        dir_fd = os.open(target_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        logger.debug(f"Saved frame atomically to {path}")
     except Exception as e:
-        # Clean up temporary file if it exists
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise e
+        logger.error(
+            f"Failed to save frame atomically to {path}: {e}",
+            exc_info=True
+        )
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 def frame_to_pil_image(frame:VideoStreamTrack) -> Image.Image:
     """Converts a video frame from `aiortc.VideoStreamTrack` to a PIL Image.

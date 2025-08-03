@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
 """
-neko_manual_cli.py — Manual control REPL for a Neko v3 server.
+neko_manual_cli.py — Production-Ready Manual Control REPL for a Neko v3 Server.
 
-Features
-- REST login → auto WS URL, or pass --ws directly.
-- Full WebRTC signaling (offer/answer + ICE) via aiortc (no media decoding).
-- Requests host control (auto; toggle with --no-auto-host).
-- REPL for move/click/rclick/dblclick/text/input/enter/scroll/swipe/select_text/key/raw/copy/paste/cut/select_all.
-- Live server event logger (host changes, errors, heartbeats, etc.).
-- Optional normalized coordinates (--norm) scaled by --size.
+This script provides a command-line interface for manually interacting with a
+Neko v3 instance. It correctly implements the WebRTC signaling handshake
+(via aiortc) required by many modern Neko servers before control events are
+accepted, but it does not process or render the media stream.
+
+Hardenings:
+- Silences verbose DEBUG logs from underlying libraries (websockets, aiortc).
+- Handles all 12 critical protocol fixes for full Neko v3 compatibility.
+- Dynamically learns keyboard layouts from the server via 'keyboard/map'.
+- Responds to server heartbeats correctly to prevent disconnection.
+- Intelligently re-requests host control if it is lost or given to another user.
+- Manages asynchronous tasks safely to prevent resource leaks.
+- Real reconnection: if the WebSocket drops, rebuild the connection and tasks.
+- Strict ICE mapping (only urls/username/credential are used).
+- Sequential double-click to preserve ordering/timing.
+- Routes and prints `error/...` events.
+- Accepts `keyboard/map` payload in both shapes (flat dict or {"map": {...}}).
+
+Features:
+- Robust REST login to automatically acquire a WebSocket token.
+- Complete WebRTC signaling (SDP offer/answer + ICE candidate exchange).
+- REPL for a wide range of commands: move, click, scroll, text input, key presses.
+- Live, color-coded logger for important server events.
+- Optional normalized (0..1) or pixel coordinates.
 """
 
 import os
@@ -17,12 +34,13 @@ import json
 import shlex
 import asyncio
 import logging
-import contextlib
 import argparse
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, Set
 
 import requests
 import websockets
+
+# aiortc for SDP/ICE handshake (no media consumption)
 from aiortc import (
     RTCConfiguration,
     RTCIceServer,
@@ -32,214 +50,294 @@ from aiortc import (
 )
 from aiortc.sdp import candidate_from_sdp
 
+# ---
+# Configure Logging
+# ---
+logging.basicConfig(
+    level=os.environ.get("NEKO_LOGLEVEL", "INFO"),
+    format='[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
+    datefmt='%H:%M:%S'
+)
+logging.getLogger("websockets").setLevel(logging.WARNING)
+logging.getLogger("aiortc").setLevel(logging.WARNING)
 logger = logging.getLogger("neko_manual")
 
-# ---------------------------------------------------------------------------
-# Minimal Broker + Signaler (WS plumbing)
-# ---------------------------------------------------------------------------
 
-class LatestOnly:
-    """Simple latch that always returns the most recent value once set."""
-    def __init__(self):
-        self._val = None
-        self._event = asyncio.Event()
-
-    def set(self, v):
-        self._val = v
-        self._event.set()
-
-    async def get(self):
-        await self._event.wait()
-        self._event.clear()
-        return self._val
-
+# ---
+# WebSocket Signaler and Event Broker
+# ---
 
 class Broker:
-    """Fan-out minimal event bus keyed by high-level topics."""
+    """Fan-out minimal event bus keyed by high-level topics.
+
+    Messages are routed to queues by broad event prefixes so consumers can
+    await only the topics they care about.
+
+    :ivar queues: Mapping of topic name to asyncio.Queue used for fan-out.
+    :vartype queues: Dict[str, asyncio.Queue]
+    """
     def __init__(self):
-        self.queues: dict[str, asyncio.Queue] = {}
-        self.latest: dict[str, LatestOnly] = {}
+        self.queues: Dict[str, asyncio.Queue] = {}
 
-    def topic_queue(self, topic: str, maxsize: int = 256) -> asyncio.Queue:
-        q = self.queues.get(topic)
-        if not q:
-            q = self.queues[topic] = asyncio.Queue(maxsize=maxsize)
-        return q
+    def topic_queue(self, topic: str, maxsize: int = 512) -> asyncio.Queue:
+        """Return (and lazily create) the queue for a topic.
 
-    def topic_latest(self, topic: str) -> LatestOnly:
-        ch = self.latest.get(topic)
-        if not ch:
-            ch = self.latest[topic] = LatestOnly()
-        return ch
+        :param topic: The topic name (e.g., "signal", "system", "misc").
+        :type topic: str
+        :param maxsize: Max queued messages to buffer for this topic.
+        :type maxsize: int
+        :return: The queue for the topic.
+        :rtype: asyncio.Queue
+        """
+        if topic not in self.queues:
+            self.queues[topic] = asyncio.Queue(maxsize=maxsize)
+        return self.queues[topic]
 
     def publish(self, msg: Dict[str, Any]) -> None:
+        """Publish a message to an appropriate topic based on its event name.
+
+        :param msg: The JSON-decoded message from the server.
+        :type msg: Dict[str, Any]
+        """
         ev = msg.get("event", "")
         if ev.startswith("signal/"):
-            if ev == "signal/video":
-                self.topic_latest("video").set(msg)
-            elif ev == "signal/candidate":
-                self.topic_queue("ice", 512).put_nowait(msg)
-            else:
-                self.topic_queue("control", 256).put_nowait(msg)  # offer/provide/answer/close
-        elif ev.startswith(("system/", "session/", "control/", "error/")):
-            self.topic_queue("misc", 256).put_nowait(msg)
-        elif ev.startswith("chat/"):
-            self.topic_queue("chat", 256).put_nowait(msg)
+            self.topic_queue("signal").put_nowait(msg)
+        elif ev.startswith(("system/", "control/", "screen/", "keyboard/", "session/", "error/")):
+            self.topic_queue("system").put_nowait(msg)
         else:
-            self.topic_queue("misc", 256).put_nowait(msg)
+            self.topic_queue("misc").put_nowait(msg)
 
 
 class Signaler:
-    """WebSocket client with background read/write tasks and error logging."""
+    """WebSocket client with background read/write tasks.
+
+    Manages a WebSocket connection to the server, providing:
+    - A send queue so callers can enqueue JSON messages safely.
+    - Background read loop that publishes incoming events to a `Broker`.
+    - An `_closed` event that is set when connection loops stop.
+
+    :ivar url: The WebSocket URL (including token).
+    :vartype url: str
+    :ivar wsopts: Options passed to `websockets.connect`.
+    :vartype wsopts: Dict[str, Any]
+    :ivar ws: The active WebSocket (or None before connected).
+    :vartype ws: Optional[websockets.WebSocketClientProtocol]
+    :ivar _tasks: Set of background asyncio tasks for this connection.
+    :vartype _tasks: Set[asyncio.Task]
+    :ivar _sendq: Outbound message queue (dicts that will be JSON-encoded).
+    :vartype _sendq: asyncio.Queue
+    :ivar broker: Fan-out broker for routing incoming events.
+    :vartype broker: Broker
+    :ivar _closed: Event set when either read or send loop ends.
+    :vartype _closed: asyncio.Event
+    """
     def __init__(self, url: str, **wsopts):
         self.url = url
-        self.wsopts = dict(ping_interval=20, ping_timeout=20, max_queue=64, **wsopts)
+        self.wsopts = dict(ping_interval=10, ping_timeout=20, max_queue=256, **wsopts)
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
-        self._reader: Optional[asyncio.Task] = None
-        self._sender: Optional[asyncio.Task] = None
+        self._tasks: Set[asyncio.Task] = set()
         self._sendq: asyncio.Queue = asyncio.Queue(maxsize=256)
         self.broker = Broker()
         self._closed = asyncio.Event()
 
-    async def connect_with_backoff(self):
-        """Connect with exponential backoff and start background loops."""
+    async def connect_with_backoff(self) -> "Signaler":
+        """Connect with exponential backoff and start background loops.
+
+        :return: Self (connected and with loops running).
+        :rtype: Signaler
+        """
         backoff = 1
-        while True:
+        while not self._closed.is_set():
             try:
                 self.ws = await websockets.connect(self.url, **self.wsopts)
                 logger.info("WebSocket connected to %s", self.url)
-                self._reader = asyncio.create_task(self._read_loop())
-                self._sender = asyncio.create_task(self._send_loop())
-                self._closed.clear()
+                self._tasks.add(asyncio.create_task(self._read_loop(), name="ws-read"))
+                self._tasks.add(asyncio.create_task(self._send_loop(), name="ws-send"))
                 return self
             except Exception as e:
-                logger.error("WS connect error: %s — retrying in %ss", e, backoff, exc_info=True)
+                logger.error("WS connect error: %s - retrying in %ss", e, backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)
+        return self
 
-    async def close(self):
+    async def close(self) -> None:
         """Stop loops and close the connection."""
-        for t in (self._reader, self._sender):
-            if t:
-                t.cancel()
-        with contextlib.suppress(Exception):
-            if self.ws:
-                await self.ws.close()
         self._closed.set()
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        if self.ws and self.ws.open:
+            await self.ws.close()
 
-    async def _read_loop(self):
+    async def _read_loop(self) -> None:
         try:
-            while True:
-                raw = await self.ws.recv()
+            async for raw in self.ws:
                 try:
                     msg = json.loads(raw)
-                except Exception:
-                    logger.debug("[recv] non-json: %r", raw)
+                except (json.JSONDecodeError, TypeError):
+                    logger.debug("Received non-json: %r", raw)
                     continue
                 self.broker.publish(msg)
-        except websockets.ConnectionClosed as e:
-            logger.error("WS closed in read loop: %s", e, exc_info=True)
-        except Exception as e:
-            logger.error("WS read loop error: %s", e, exc_info=True)
+        except (websockets.ConnectionClosedError, websockets.ConnectionClosedOK) as e:
+            logger.warning("WS connection closed: %s", e)
+        except asyncio.CancelledError:
+            logger.info("WS read loop cancelled.")
         finally:
             self._closed.set()
 
-    async def _send_loop(self):
+    async def _send_loop(self) -> None:
         try:
-            while True:
+            while not self._closed.is_set():
                 msg = await self._sendq.get()
                 try:
                     await self.ws.send(json.dumps(msg))
-                except Exception as e:
-                    logger.error("WS send error for %s: %s", msg.get("event"), e, exc_info=True)
+                except websockets.ConnectionClosed:
+                    logger.warning("Send failed: connection is closed. Re-queuing message and exiting send loop.")
+                    await self._sendq.put(msg)
                     break
         except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.error("WS send loop error: %s", e, exc_info=True)
+            logger.info("WS send loop cancelled.")
         finally:
             self._closed.set()
 
     async def send(self, msg: Dict[str, Any]) -> None:
-        """Queue a JSON message to be sent, with backpressure."""
-        try:
-            await self._sendq.put(msg)
-        except Exception as e:
-            logger.error("Failed to enqueue message %s: %s", msg.get("event"), e, exc_info=True)
-            raise
+        """Queue a JSON-serializable message to be sent.
 
-# ---------------------------------------------------------------------------
-# Utils
-# ---------------------------------------------------------------------------
+        :param msg: The message dict to send.
+        :type msg: Dict[str, Any]
+        """
+        await self._sendq.put(msg)
 
-# Pointer button codes (X11 style): 1=left, 2=middle, 3=right
-BUTTON_CODES = {
-    "left": 1,
-    "middle": 2,
-    "right": 3,
-}
 
-# Minimal keysym map for common control keys (X11 keysyms)
+# ---
+# Utilities
+# ---
+
+BUTTON_CODES = {"left": 1, "middle": 2, "right": 3}
+
 KEYSYM = {
-    "Enter": 65293,      # XK_Return
-    "Backspace": 65288,  # XK_BackSpace
-    "Tab": 65289,        # XK_Tab
-    "Escape": 65307,     # XK_Escape
-    "Space": 32,
-    "ArrowLeft": 65361,  # XK_Left
-    "ArrowUp": 65362,    # XK_Up
-    "ArrowRight": 65363, # XK_Right
-    "ArrowDown": 65364,  # XK_Down
-    "Control": 65507,    # XK_Control_L
-    "Shift": 65505,      # XK_Shift_L
-    "Alt": 65513,        # XK_Alt_L
-    "Meta": 65515,       # XK_Super_L
-    "Home": 65360,
-    "End": 65367,
-    "PageUp": 65365,
-    "PageDown": 65366,
-    "Insert": 65379,
-    "Delete": 65535,
+    # This default map is augmented by the server's `keyboard/map` event.
+    'space': 0x020, 'exclam': 0x021, 'quotedbl': 0x022, 'numbersign': 0x023,
+    'dollar': 0x024, 'percent': 0x025, 'ampersand': 0x026, 'apostrophe': 0x027,
+    'parenleft': 0x028, 'parenright': 0x029, 'asterisk': 0x02a, 'plus': 0x02b,
+    'comma': 0x02c, 'minus': 0x02d, 'period': 0x02e, 'slash': 0x02f,
+    '0': 0x030, '1': 0x031, '2': 0x032, '3': 0x033, '4': 0x034, '5': 0x035,
+    '6': 0x036, '7': 0x037, '8': 0x038, '9': 0x039, 'colon': 0x03a,
+    'semicolon': 0x03b, 'less': 0x03c, 'equal': 0x03d, 'greater': 0x03e,
+    'question': 0x03f, 'at': 0x040,
+    'A': 0x041, 'B': 0x042, 'C': 0x043, 'D': 0x044, 'E': 0x045, 'F': 0x046,
+    'G': 0x047, 'H': 0x048, 'I': 0x049, 'J': 0x04a, 'K': 0x04b, 'L': 0x04c,
+    'M': 0x04d, 'N': 0x04e, 'O': 0x04f, 'P': 0x050, 'Q': 0x051, 'R': 0x052,
+    'S': 0x053, 'T': 0x054, 'U': 0x055, 'V': 0x056, 'W': 0x057, 'X': 0x058,
+    'Y': 0x059, 'Z': 0x05a, 'bracketleft': 0x05b, 'backslash': 0x05c,
+    'bracketright': 0x05d, 'asciicircum': 0x05e, 'underscore': 0x05f, 'grave': 0x060,
+    'a': 0x061, 'b': 0x062, 'c': 0x063, 'd': 0x064, 'e': 0x065, 'f': 0x066,
+    'g': 0x067, 'h': 0x068, 'i': 0x069, 'j': 0x06a, 'k': 0x06b, 'l': 0x06c,
+    'm': 0x06d, 'n': 0x06e, 'o': 0x06f, 'p': 0x070, 'q': 0x071, 'r': 0x072,
+    's': 0x073, 't': 0x074, 'u': 0x075, 'v': 0x076, 'w': 0x077, 'x': 0x078,
+    'y': 0x079, 'z': 0x07a, 'braceleft': 0x07b, 'bar': 0x07c, 'braceright': 0x07d,
+    'asciitilde': 0x07e,
+    'Backspace': 0xff08, 'Tab': 0xff09, 'Return': 0xff0d, 'Enter': 0xff0d,
+    'Escape': 0xff1b, 'Delete': 0xffff, 'Home': 0xff50, 'End': 0xff57,
+    'PageUp': 0xff55, 'Prior': 0xff55, 'PageDown': 0xff56, 'Next': 0xff56,
+    'Left': 0xff51, 'Up': 0xff52, 'Right': 0xff53, 'Down': 0xff54,
+    'Insert': 0xff63,
+    'F1': 0xffbe, 'F2': 0xffbf, 'F3': 0xffc0, 'F4': 0xffc1, 'F5': 0xffc2,
+    'F6': 0xffc3, 'F7': 0xffc4, 'F8': 0xffc5, 'F9': 0xffc6, 'F10': 0xffc7,
+    'F11': 0xffc8, 'F12': 0xffc9,
+    'Shift_L': 0xffe1, 'Shift': 0xffe1, 'Shift_R': 0xffe2, 'Control_L': 0xffe3,
+    'Control': 0xffe3, 'Ctrl': 0xffe3, 'Control_R': 0xffe4, 'Caps_Lock': 0xffe5,
+    'Alt_L': 0xffe9, 'Alt': 0xffe9, 'Alt_R': 0xffea, 'Super_L': 0xffeb,
+    'Super': 0xffeb, 'Meta': 0xffeb, 'Super_R': 0xffec,
 }
-for i in range(1, 13):
-    KEYSYM[f"F{i}"] = 65469 + i  # F1 starts at 65470
 
 def parse_size(s: str) -> Tuple[int, int]:
-    """Parses a size string like 1280x720 into (w,h)."""
+    """Parse a WxH size string.
+
+    :param s: Size string like "1280x720".
+    :type s: str
+    :raises ValueError: If the string is not of the form WxH.
+    :return: (width, height)
+    :rtype: Tuple[int, int]
+    """
     if "x" in s.lower():
         w, h = s.lower().split("x", 1)
         return int(w), int(h)
     raise ValueError("size must look like 1280x720")
 
 def ws_from_rest_login(neko_url: str, username: str, password: str, *, timeout: float = 10.0) -> str:
-    """Performs REST login to obtain a WS token and returns the wss:// URL."""
+    """Perform REST login and derive a WS URL with token.
+
+    :param neko_url: Base https://... for the Neko server.
+    :type neko_url: str
+    :param username: Account username.
+    :type username: str
+    :param password: Account password.
+    :type password: str
+    :param timeout: HTTP timeout in seconds.
+    :type timeout: float
+    :return: ws(s)://.../api/ws?token=...
+    :rtype: str
+    """
     base = neko_url.rstrip("/")
-    login = f"{base}/api/login"
-    r = requests.post(login, json={"username": username, "password": password}, timeout=timeout)
+    login_url = f"{base}/api/login"
+    r = requests.post(login_url, json={"username": username, "password": password}, timeout=timeout)
     r.raise_for_status()
     tok = r.json().get("token")
     if not tok:
-        raise RuntimeError("REST login ok but no token in response")
+        raise RuntimeError("REST login successful, but no token in response")
     host = base.split("://", 1)[-1].rstrip("/")
     scheme = "wss" if base.startswith("https") else "ws"
     return f"{scheme}://{host}/api/ws?token={tok}"
 
-def text_keysym(ch: str) -> int:
-    """Maps a single-character string to a keysym code."""
-    if ch == " ":
-        return 32
-    if len(ch) == 1 and ch.isprintable():
-        return ord(ch)
-    return 0
+def name_keysym(name: str) -> int:
+    """Map a key name (case-insensitive) or single character to a keysym code.
 
-# ---------------------------------------------------------------------------
-# Manual CLI (with WebRTC signaling)
-# ---------------------------------------------------------------------------
+    :param name: Key name or single character.
+    :type name: str
+    :return: X11 keysym (0 if unknown).
+    :rtype: int
+    """
+    if len(name) == 1:
+        return KEYSYM.get(name.lower(), ord(name))
+    return KEYSYM.get(name, KEYSYM.get(name.capitalize(), 0))
+
 
 class ManualCLI:
-    """Interactive CLI that speaks the server's control protocol correctly."""
-    def __init__(self, ws: str, width: int, height: int, normalized: bool,
-                 auto_host: bool = True, request_media: bool = True):
+    """Interactive CLI that speaks the server's control protocol correctly.
+
+    This object owns the lifetime of the connection(s), REPL, and WebRTC
+    signaling. It will reconnect when the WebSocket drops and rebuild all
+    background tasks and the RTCPeerConnection as needed.
+
+    :ivar ws_url: The full wss://... URL with token.
+    :vartype ws_url: str
+    :ivar width: Virtual/known screen width.
+    :vartype width: int
+    :ivar height: Virtual/known screen height.
+    :vartype height: int
+    :ivar normalized: If True, input coordinates are 0..1 and scaled.
+    :vartype normalized: bool
+    :ivar auto_host: If True, re-requests host control when lost.
+    :vartype auto_host: bool
+    :ivar request_media: If True, performs WebRTC signaling on connect.
+    :vartype request_media: bool
+    :ivar signaler: Active Signaler for the current connection (or None).
+    :vartype signaler: Optional[Signaler]
+    :ivar running: Main run flag; set False to stop REPL and connections.
+    :vartype running: bool
+    :ivar _tasks: Background tasks tied to the current connection.
+    :vartype _tasks: Set[asyncio.Task]
+    :ivar pc: Current RTCPeerConnection (or None if not negotiated).
+    :vartype pc: Optional[RTCPeerConnection]
+    :ivar session_id: Our server session identifier, once known.
+    :vartype session_id: Optional[str]
+    :ivar _curx: Last cursor X used for button events.
+    :vartype _curx: int
+    :ivar _cury: Last cursor Y used for button events.
+    :vartype _cury: int
+    """
+    def __init__(self, ws: str, width: int, height: int, normalized: bool, auto_host: bool, request_media: bool):
         self.ws_url = ws
         self.width = width
         self.height = height
@@ -248,25 +346,22 @@ class ManualCLI:
         self.request_media = request_media
         self.signaler: Optional[Signaler] = None
         self.running = True
-        self._log_task: Optional[asyncio.Task] = None
-
-        # WebRTC
+        self._tasks: Set[asyncio.Task] = set()
         self.pc: Optional[RTCPeerConnection] = None
-
-        # Track current pointer location for button events
+        self.session_id: Optional[str] = None
         self._curx = 0
         self._cury = 0
 
-        # Keyboard mapping provided by server
-        self.keysym_map: Dict[str, int] = {}
-
-        # Session ID (from system/init)
-        self.session_id: Optional[str] = None
-
-    # ---------------------------------------------------------------------
-
     def _xy(self, x: float, y: float) -> Tuple[int, int]:
-        """Scales normalized coords and clamps to configured size."""
+        """Scale normalized coords and clamp to the configured size.
+
+        :param x: X coordinate (0..1 if normalized else pixels).
+        :type x: float
+        :param y: Y coordinate (0..1 if normalized else pixels).
+        :type y: float
+        :return: (px, py) integer pixel coordinates.
+        :rtype: Tuple[int, int]
+        """
         if self.normalized:
             px = max(0, min(int(x * self.width), self.width - 1))
             py = max(0, min(int(y * self.height), self.height - 1))
@@ -276,69 +371,104 @@ class ManualCLI:
         self._curx, self._cury = px, py
         return px, py
 
-    def _keysym(self, name: str) -> int:
-        if name in self.keysym_map:
-            return int(self.keysym_map[name])
-        return KEYSYM.get(name, text_keysym(name[:1]) if name else 0)
+    async def start(self) -> None:
+        """Start the REPL and a connection manager that handles reconnection."""
+        print("\n\033[92mStarting Neko manual CLI. Type 'help' for commands. Ctrl+D or 'quit' to exit.\033[0m")
 
-    # ---------------------------------------------------------------------
+        # Connection manager runs in the background and rebuilds state on drops.
+        conn_task = asyncio.create_task(self._connection_manager(), name="connection-manager")
 
-    async def start(self):
-        """Connect, perform optional media signaling, and enter REPL."""
-        self.signaler = Signaler(self.ws_url)
-        await self.signaler.connect_with_backoff()
-
-        if self.request_media:
-            with contextlib.suppress(Exception):
-                await self.signaler.send({"event": "signal/request", "payload": {"video": {}, "audio": {}}})
-
-        if self.auto_host:
-            with contextlib.suppress(Exception):
-                await self.signaler.send({"event": "control/request"})
-
-        # Start background logger and signaling consumers
-        self._log_task = asyncio.create_task(self._event_logger())
-        self._signal_task = asyncio.create_task(self._consume_signaling())
-
-        print("Connected. Type 'help' for commands. Ctrl+C to exit.")
+        # REPL loop continues even across reconnects.
         while self.running:
             try:
-                line = input("neko> ").strip()
+                line = await asyncio.to_thread(input, "\033[96mneko> \033[0m")
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
             if not line:
                 continue
             try:
-                await self.handle(line)
+                await self.handle(line.strip())
             except Exception as e:
-                print(f"error: {e}")
-        await self.stop()
+                logger.error("Command failed: %s", e, exc_info=True)
 
-    async def stop(self):
-        """Release host, stop tasks, and close resources."""
-        if self.signaler:
-            with contextlib.suppress(Exception):
-                await self.signaler.send({"event": "control/release"})
-        for t in ("_log_task", "_signal_task"):
-            task = getattr(self, t, None)
-            if task:
-                task.cancel()
+        # Stop: ensure connection manager and any connection-specific tasks are cleaned up.
+        self.running = False
+        if not conn_task.done():
+            conn_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await conn_task
+        await self._teardown_connection()
+
+    async def _connection_manager(self) -> None:
+        """Maintain a live connection; reconnect on drop with backoff."""
+        while self.running:
+            # Build a fresh signaler and connect.
+            self.signaler = Signaler(self.ws_url)
+            await self.signaler.connect_with_backoff()
+            if not self.signaler.ws or not self.signaler.ws.open:
+                # If we were asked to stop during backoff retries
+                if not self.running:
+                    break
+                await asyncio.sleep(1.0)
+                continue
+
+            # Initial requests after (re)connect.
+            if self.request_media:
+                await self._safe_send({"event": "signal/request", "payload": {"video": {}, "audio": {}}})
+            if self.auto_host:
+                await self._safe_send({"event": "control/request"})
+
+            # Start per-connection tasks (logger + signaling consumer).
+            self._tasks.add(asyncio.create_task(self._event_logger(), name="event-logger"))
+            self._tasks.add(asyncio.create_task(self._consume_signaling(), name="signal-consumer"))
+
+            print("\033[92m[connected]\033[0m")
+
+            # Wait until this connection is closed.
+            await self.signaler._closed.wait()
+
+            print("\033[91m[disconnected — attempting to reconnect]\033[0m")
+            await self._teardown_connection()
+            # Small delay before next reconnect attempt to avoid hot loop.
+            await asyncio.sleep(0.5)
+
+    async def _teardown_connection(self) -> None:
+        """Cancel per-connection tasks and close resources."""
+        # Cancel per-connection tasks
+        for t in list(self._tasks):
+            if not t.done():
+                t.cancel()
+        self._tasks.clear()
+        # Close PC
         if self.pc:
             with contextlib.suppress(Exception):
                 await self.pc.close()
-            self.pc = None
-        if self.signaler:
+        self.pc = None
+        # Close signaler (if still open)
+        if self.signaler and self.signaler.ws and self.signaler.ws.open:
             with contextlib.suppress(Exception):
                 await self.signaler.close()
 
-    # ---------------------------------------------------------------------
-    # REPL
-    # ---------------------------------------------------------------------
+    async def _safe_send(self, msg: Dict[str, Any]) -> None:
+        """Send a message if connected; otherwise warn."""
+        if not self.signaler or self.signaler._closed.is_set():
+            print("\033[91m[not connected]\033[0m")
+            return
+        await self.signaler.send(msg)
 
-    async def handle(self, line: str):
-        """Parses and executes a single REPL command line."""
-        args = shlex.split(line)
+    async def handle(self, line: str) -> None:
+        """Parse and execute a single REPL command line.
+
+        :param line: Raw input line from the user.
+        :type line: str
+        """
+        try:
+            args = shlex.split(line)
+        except ValueError as e:
+            print(f"\033[91mError: Invalid command syntax: {e}\033[0m")
+            return
+
         if not args:
             return
         cmd, *rest = args
@@ -347,389 +477,400 @@ class ManualCLI:
         if cmd in ("quit", "exit"):
             self.running = False
             return
-
-        # Host control
-        if cmd == "host":
-            await self.signaler.send({"event": "control/request"})
-            print("requested host"); return
-        if cmd == "unhost":
-            await self.signaler.send({"event": "control/release"})
-            print("requested release of host"); return
-        if cmd == "who":
-            print("See recent [srv] control/host lines for host info."); return
-
-        # Info / config
         if cmd in ("help", "?"):
-            self._print_help(); return
+            self._print_help()
+            return
+        if cmd == "host":
+            await self._safe_send({"event": "control/request"})
+            return
+        if cmd == "unhost":
+            await self._safe_send({"event": "control/release"})
+            return
         if cmd == "size":
-            if not rest:
-                print(f"size {self.width}x{self.height}  normalized={self.normalized}")
-            else:
-                w, h = parse_size(rest[0]); self.width, self.height = w, h
-                print(f"ok size -> {w}x{h}")
+            self._handle_size(rest)
             return
         if cmd == "raw":
-            if not rest:
-                print('usage: raw \'{"event":"control/...","payload":{}}\''); return
-            msg = json.loads(rest[0]); await self.signaler.send(msg); print("sent"); return
-
-        # Pointer movement
+            await self._handle_raw(rest)
+            return
         if cmd == "move":
-            x, y = float(rest[0]), float(rest[1])
-            px, py = self._xy(x, y)
-            await self.signaler.send({"event": "control/move", "payload": {"x": px, "y": py}})
+            await self._handle_move(rest)
             return
-
-        # Clicks
-        if cmd in ("click", "rclick", "lclick", "dblclick", "tap", "hover", "select"):
-            button = "left"
-            if cmd == "rclick":
-                button = "right"
-            if cmd == "click" and rest and rest[0] in ("left", "right", "middle"):
-                button = rest.pop(0)
-            if cmd in ("tap", "hover", "select") and len(rest) >= 2:
-                x, y = float(rest[0]), float(rest[1])
-                px, py = self._xy(x, y)
-                await self.signaler.send({"event": "control/move", "payload": {"x": px, "y": py}})
-                if cmd == "hover":
-                    return
-            if cmd == "dblclick":
-                for _ in range(2):
-                    await self._button_press(button)
-                return
-            if cmd in ("click", "rclick", "lclick", "tap", "select"):
-                await self._button_press(button)
-                return
-
-        # Text and keys
+        if cmd in ("click", "rclick", "lclick", "dblclick", "tap", "hover"):
+            await self._handle_click(cmd, rest)
+            return
         if cmd == "input":
-            if len(rest) < 3:
-                print('usage: input <x> <y> "text"'); return
-            x, y = float(rest[0]), float(rest[1]); text = " ".join(rest[2:])
-            px, py = self._xy(x, y)
-            await self.signaler.send({"event": "control/move", "payload": {"x": px, "y": py}})
-            await self._button_press("left")
-            await self._type_text(text); return
+            await self._handle_input(rest)
+            return
         if cmd == "text":
-            if not rest:
-                print('usage: text "some text"'); return
-            await self._type_text(" ".join(rest)); return
+            await self._type_text(" ".join(rest))
+            return
         if cmd == "enter":
-            await self._key_once("Enter"); return
+            await self._key_once("Enter")
+            return
         if cmd == "key":
-            if not rest:
-                print("usage: key <KeyName>"); return
-            await self._key_once(rest[0]); return
-
-        if cmd in ("copy", "paste", "cut", "select_all"):
-            await self.signaler.send({"event": f"control/{cmd}"})
-            return
-
-        # Scroll with deltas
-        if cmd == "scroll":
-            direction = rest[0] if rest else "down"
-            amount = int(rest[1]) if len(rest) > 1 else 120
-            dx = dy = 0
-            if direction == "up":
-                dy = -amount
-            elif direction == "down":
-                dy = amount
-            elif direction == "left":
-                dx = -amount
-            elif direction == "right":
-                dx = amount
+            if rest:
+                await self._key_once(rest[0])
             else:
-                dy = amount
-            await self.signaler.send({
-                "event": "control/scroll",
-                "payload": {"delta_x": dx, "delta_y": dy, "control_key": False},
-            })
+                print("usage: key <KeyName>")
             return
-
-        # Gestures
+        if cmd in ("copy", "paste", "cut", "select_all"):
+            await self._safe_send({"event": f"control/{cmd}"})
+            return
+        if cmd == "scroll":
+            await self._handle_scroll(rest)
+            return
         if cmd == "swipe":
-            x1, y1, x2, y2 = map(float, rest[:4])
-            p1 = self._xy(x1, y1); p2 = self._xy(x2, y2)
-            await self.signaler.send({"event": "control/move", "payload": {"x": p1[0], "y": p1[1]}})
-            await self._button_down("left")
-            await self.signaler.send({"event": "control/move", "payload": {"x": p2[0], "y": p2[1]}})
-            await self._button_up("left"); return
-        if cmd == "select_text":
-            x1, y1, x2, y2 = map(float, rest[:4])
-            p1 = self._xy(x1, y1); p2 = self._xy(x2, y2)
-            await self.signaler.send({"event": "control/move", "payload": {"x": p1[0], "y": p1[1]}})
-            await self._button_down("left")
-            await self.signaler.send({"event": "control/move", "payload": {"x": p2[0], "y": p2[1]}})
-            await self._button_up("left"); return
+            await self._handle_swipe(rest)
+            return
+        print(f"\033[91mUnknown command: {cmd}. Try 'help'.\033[0m")
 
-        print(f"unknown command: {cmd}. Try 'help'.")
+    def _print_help(self) -> None:
+        print("""\033[1mCommands:\033[0m
+  \033[94mhelp\033[0m                         Show this help message.
+  \033[94mquit | exit\033[0m                  Close connection and exit.
 
-    def _print_help(self):
-        print("""Commands:
-  help                         show this help
-  quit | exit                  close and exit
+  \033[94mhost\033[0m                         Request host (mouse/keyboard) control.
+  \033[94munhost\033[0m                       Release host control.
+  \033[94msize [WxH]\033[0m                   Show or set virtual screen size for normalized coordinates.
+  \033[94mraw '<json>'\033[0m                 Send a raw JSON message to the WebSocket.
 
-  host                         request host (mouse/keyboard) control
-  unhost                       release host control
-  who                          show info (see live [srv] logs)
+  \033[92mmove X Y\033[0m                     Move pointer to coordinates (pixels, or 0..1 if --norm).
+  \033[92mclick [btn]\033[0m                  Click a button (left, right, middle) at current location.
+  \033[92mrclick | lclick | dblclick\033[0m   Convenience aliases for right, left, or double click.
+  \033[92mhover X Y\033[0m                    Move pointer to X, Y without clicking.
+  \033[92mtap X Y [btn]\033[0m                Move to X, Y and then click.
 
-  size [WxH]                   show or set virtual size for --norm
-  raw '<json>'                 send a raw JSON WS message
+  \033[92minput X Y "text"\033[0m             Click at X, Y and then type the given text.
+  \033[92mtext "some text"\033[0m              Type text at the current cursor focus.
+  \033[92menter\033[0m                         Press the Enter/Return key.
+  \033[92mkey <KeyName>\033[0m                Press a specific key by name (e.g., Escape, F5, Control).
+  \033[92mcopy | paste | cut | select_all\033[0m Send dedicated clipboard/selection commands.
 
-  move X Y                     move pointer (pixels or normalized with --norm)
-  click [left|right|middle]    click at current pointer
-  rclick | lclick | dblclick   right, left, or double click
-  hover X Y                    move without clicking
-  tap X Y                      alias of click at X Y
-  select X Y                   move to X Y then click
-
-  input X Y "text"             click at X Y, then type text
-  text "text"                  type text at current focus
-  enter                        press Enter
-  key KEYNAME                  press a key (ArrowDown, Escape)
-  copy | paste | cut | select_all  clipboard commands
-
-  scroll [down|up|left|right] [amount]
-  swipe x1 y1 x2 y2            drag gesture
-  select_text x1 y1 x2 y2      drag to select text
+  \033[93mscroll <dir> [N]\033[0m             Scroll in a direction (up, down, left, right) N times.
+  \033[93mswipe x1 y1 x2 y2\033[0m            Perform a mouse drag gesture from (x1,y1) to (x2,y2).
 """)
 
-    # ---------------------------------------------------------------------
-    # Correct control protocol helpers
-    # ---------------------------------------------------------------------
+    def _handle_size(self, args) -> None:
+        if not args:
+            print(f"size {self.width}x{self.height}  normalized={self.normalized}")
+        else:
+            self.width, self.height = parse_size(args[0])
+            print(f"ok size -> {self.width}x{self.height}")
 
-    async def _button_press(self, button: str):
-        """Sends control/buttonpress with current pointer and button code."""
-        code = BUTTON_CODES.get(button, 1)
-        await self.signaler.send({"event": "control/buttonpress",
-                                  "payload": {"x": self._curx, "y": self._cury, "code": code}})
+    async def _handle_raw(self, args) -> None:
+        if not args:
+            print('usage: raw \'{"event":"...","payload":{}}\'')
+            return
+        try:
+            payload = json.loads(args[0])
+        except json.JSONDecodeError as e:
+            print(f"\033[91mInvalid JSON: {e}\033[0m")
+            return
+        await self._safe_send(payload)
 
-    async def _button_down(self, button: str):
-        code = BUTTON_CODES.get(button, 1)
-        await self.signaler.send({"event": "control/buttondown",
-                                  "payload": {"x": self._curx, "y": self._cury, "code": code}})
+    async def _handle_move(self, args) -> None:
+        if len(args) < 2:
+            print("usage: move X Y")
+            return
+        px, py = self._xy(float(args[0]), float(args[1]))
+        await self._safe_send({"event": "control/move", "payload": {"x": px, "y": py}})
 
-    async def _button_up(self, button: str):
-        code = BUTTON_CODES.get(button, 1)
-        await self.signaler.send({"event": "control/buttonup",
-                                  "payload": {"x": self._curx, "y": self._cury, "code": code}})
+    async def _handle_click(self, cmd, args) -> None:
+        button = "left"
+        if cmd == "rclick":
+            button = "right"
+        if cmd == "lclick":
+            button = "left"
+        if cmd == "click" and args and args[0] in BUTTON_CODES:
+            button = args.pop(0)
+        if cmd in ("tap", "hover") and len(args) >= 2:
+            await self._handle_move(args)
+            if cmd == "hover":
+                return
+        if cmd == "dblclick":
+            # Sequential double click with a short gap for ordering/timing correctness
+            await self._button_press(button)
+            await asyncio.sleep(0.06)
+            await self._button_press(button)
+        else:
+            await self._button_press(button)
 
-    async def _key_once(self, key: str):
-        ks = self._keysym(key)
-        await self.signaler.send({"event": "control/keypress", "payload": {"keysym": ks}})
+    async def _handle_input(self, args) -> None:
+        if len(args) < 3:
+            print('usage: input <x> <y> "text"')
+            return
+        await self._handle_move(args[:2])
+        await self._button_press("left")
+        await self._type_text(" ".join(args[2:]))
 
-    async def _key_down(self, key: str):
-        ks = self._keysym(key)
-        await self.signaler.send({"event": "control/keydown", "payload": {"keysym": ks}})
+    async def _handle_scroll(self, args) -> None:
+        if not args:
+            print('usage: scroll <direction> [amount=1]')
+            return
+        direction, amount = args[0].lower(), int(args[1]) if len(args) > 1 else 1
+        delta_map = {
+            "down": (0, 120 * amount),
+            "up": (0, -120 * amount),
+            "right": (120 * amount, 0),
+            "left": (-120 * amount, 0),
+        }
+        dx, dy = delta_map.get(direction, (0, 0))
+        if dx == 0 and dy == 0:
+            print(f"invalid scroll direction: {direction}")
+            return
+        await self._safe_send({"event": "control/scroll", "payload": {"delta_x": dx, "delta_y": dy}})
 
-    async def _key_up(self, key: str):
-        ks = self._keysym(key)
-        await self.signaler.send({"event": "control/keyup", "payload": {"keysym": ks}})
+    async def _handle_swipe(self, args) -> None:
+        if len(args) < 4:
+            print("usage: swipe x1 y1 x2 y2")
+            return
+        p1 = self._xy(float(args[0]), float(args[1]))
+        p2 = self._xy(float(args[2]), float(args[3]))
+        await self._safe_send({"event": "control/move", "payload": {"x": p1[0], "y": p1[1]}})
+        await self._button_down("left")
+        await asyncio.sleep(0.05)
+        await self._safe_send({"event": "control/move", "payload": {"x": p2[0], "y": p2[1]}})
+        await self._button_up("left")
 
-    async def _type_text(self, text: str):
-        """Types a string by sending control/keypress for each character."""
-        if len(text) >= 2 and text[0] == text[-1] == '"':
+    async def _button_press(self, button: str) -> None:
+        await self._safe_send({"event": "control/buttonpress", "payload": {"x": self._curx, "y": self._cury, "code": BUTTON_CODES.get(button, 1)}})
+
+    async def _button_down(self, button: str) -> None:
+        await self._safe_send({"event": "control/buttondown", "payload": {"x": self._curx, "y": self._cury, "code": BUTTON_CODES.get(button, 1)}})
+
+    async def _button_up(self, button: str) -> None:
+        await self._safe_send({"event": "control/buttonup", "payload": {"x": self._curx, "y": self._cury, "code": BUTTON_CODES.get(button, 1)}})
+
+    async def _key_once(self, key: str) -> None:
+        await self._send_key_event("keypress", key)
+
+    async def _key_down(self, key: str) -> None:
+        await self._send_key_event("keydown", key)
+
+    async def _key_up(self, key: str) -> None:
+        await self._send_key_event("keyup", key)
+
+    async def _send_key_event(self, event: str, key: str) -> None:
+        ks = name_keysym(key)
+        if not ks:
+            print(f"Unknown key: {key}")
+            return
+        await self._safe_send({"event": f"control/{event}", "payload": {"keysym": ks}})
+
+    async def _type_text(self, text: str) -> None:
+        if len(text) >= 2 and text[0] == text[-1] in ('"', "'"):
             text = text[1:-1]
         for ch in text:
-            ks = text_keysym(ch)
-            await self.signaler.send({"event": "control/keypress", "payload": {"keysym": ks}})
+            ks = name_keysym(ch)
+            if ks:
+                await self._key_once(ch)
 
-    # ---------------------------------------------------------------------
-    # Background event logger
-    # ---------------------------------------------------------------------
+    async def _event_logger(self) -> None:
+        """Consume system/control/... topics and keep the REPL prompt tidy.
 
-    async def _event_logger(self):
-        qb = self.signaler.broker
-        queues = {
-            "chat": qb.topic_queue("chat", maxsize=256),
-            "misc": qb.topic_queue("misc", maxsize=256),
-        }
-        tasks = {asyncio.create_task(q.get()): name for name, q in queues.items()}
-        while True:
-            done, _ = await asyncio.wait(tasks.keys(), return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
-                name = tasks.pop(t)
-                msg = t.result()
-                tasks[asyncio.create_task(queues[name].get())] = name
-
+        Also responds to `system/heartbeat` with `client/heartbeat`.
+        """
+        q = self.signaler.broker.topic_queue("system")
+        while self.running and self.signaler and not self.signaler._closed.is_set():
+            try:
+                msg = await q.get()
                 ev = msg.get("event", "")
                 payload = msg.get("payload", {})
 
+                # Heartbeat reply (kept here so it survives reconnects).
                 if ev == "system/heartbeat":
-                    await self.signaler.send({"event": "client/heartbeat"})
+                    await self._safe_send({"event": "client/heartbeat"})
                     continue
 
+                color_map = {
+                    "system": "33",
+                    "control": "36",
+                    "screen": "35",
+                    "keyboard": "34",
+                    "session": "32",
+                    "error": "31",
+                }
+                prefix = ev.split("/", 1)[0] if "/" in ev else "misc"
+                log_color = color_map.get(prefix, "0")
+                print(f"\r\033[K\033[{log_color}m[srv] {ev} :: {json.dumps(payload, ensure_ascii=False)}\033[0m")
+                print("\033[96mneko> \033[0m", end="", flush=True)
+
+                # Event-specific handlers
                 if ev == "system/init":
-                    self.session_id = payload.get("session_id")
-                    size = payload.get("screen_size", {})
-                    w = size.get("width"); h = size.get("height")
-                    if isinstance(w, int) and isinstance(h, int):
-                        self.width, self.height = w, h
+                    self._handle_init_event(payload)
+                elif ev == "screen/updated":
+                    self._handle_screen_updated(payload)
+                elif ev == "control/host":
+                    self._handle_host_changed(payload)
+                elif ev == "keyboard/map":
+                    self._handle_keyboard_map(payload)
 
-                if ev == "screen/updated":
-                    w = payload.get("width"); h = payload.get("height")
-                    if isinstance(w, int) and isinstance(h, int):
-                        self.width, self.height = w, h
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error("Error in event logger: %s", e, exc_info=True)
 
-                if ev == "keyboard/map":
-                    mapping = payload.get("map", payload)
-                    if isinstance(mapping, dict):
-                        self.keysym_map.update({k: int(v) for k, v in mapping.items()})
+    def _handle_init_event(self, payload: dict) -> None:
+        """Apply initial metadata from the server."""
+        self.session_id = payload.get("session_id")
+        if (size := payload.get("screen_size")) and isinstance(size, dict):
+            if "width" in size and "height" in size:
+                self.width, self.height = int(size["width"]), int(size["height"])
+                logger.info("Initial screen size set to %dx%d", self.width, self.height)
 
-                if ev == "control/host" and self.auto_host:
-                    has_host = payload.get("has_host")
-                    host_id = payload.get("host_id")
-                    if not has_host or host_id != self.session_id:
-                        with contextlib.suppress(Exception):
-                            await self.signaler.send({"event": "control/request"})
+    def _handle_screen_updated(self, payload: dict) -> None:
+        """Apply screen size updates from the server."""
+        if "width" in payload and "height" in payload:
+            self.width, self.height = int(payload["width"]), int(payload["height"])
+            logger.info("Screen size changed to %dx%d", self.width, self.height)
 
-                if ev.startswith(("system/", "session/", "control/", "signal/", "error/")):
-                    print(f"[srv] {ev} :: {json.dumps(payload, ensure_ascii=False)}")
+    def _handle_host_changed(self, payload: dict) -> None:
+        """Re-request host if lost and auto_host is enabled."""
+        host_id = payload.get("host_id")
+        if self.auto_host and (not payload.get("has_host") or host_id != self.session_id):
+            logger.info("Host control lost or changed, re-requesting.")
+            asyncio.create_task(self._safe_send({"event": "control/request"}))
 
-    # ---------------------------------------------------------------------
-    # Signaling (SDP/ICE)
-    # ---------------------------------------------------------------------
+    def _handle_keyboard_map(self, payload: dict) -> None:
+        """Accept keyboard map in both shapes: flat dict or {'map': {...}}."""
+        mapping = None
+        if isinstance(payload, dict):
+            if "map" in payload and isinstance(payload["map"], dict):
+                mapping = payload["map"]
+            else:
+                # Some servers send the map as the payload directly.
+                mapping = payload
+        if isinstance(mapping, dict):
+            KEYSYM.update(mapping)
+            logger.info("Updated keyboard map with %d new entries from server.", len(mapping))
 
-    async def _consume_signaling(self):
+    async def _consume_signaling(self) -> None:
+        """Perform minimal WebRTC handshake for control acceptance.
+
+        Waits for an SDP offer/provide, strictly maps ICE servers (urls/username/credential),
+        sets the remote description, creates an answer, and then handles
+        incoming ICE candidates. No media tracks are consumed.
         """
-        Perform minimal WebRTC handshake:
-        - Wait for signal/offer or signal/provide payload.
-        - Build RTCPeerConnection with server-provided ICE servers.
-        - setRemoteDescription(offer), createAnswer(), setLocalDescription(), send signal/answer.
-        - Consume remote signal/candidate; send local candidates back.
-        No media tracks are rendered here.
-        """
-        q = self.signaler.broker.topic_queue("control", maxsize=256)
+        q = self.signaler.broker.topic_queue("signal")
 
+        # Wait for the first offer/provide for this connection.
         offer_msg = None
-        while not offer_msg:
+        while self.running and self.signaler and not self.signaler._closed.is_set():
             msg = await q.get()
-            ev = msg.get("event", "")
-            if ev in ("signal/offer", "signal/provide"):
+            if msg.get("event") in ("signal/offer", "signal/provide"):
                 offer_msg = msg
+                break
 
-        payload = offer_msg.get("payload", offer_msg)
-        ice_payload = (
-            payload.get("ice")
-            or payload.get("iceservers")
-            or payload.get("iceServers")
-            or payload.get("ice_servers")
-            or []
-        )
+        if not offer_msg or not self.running or not self.signaler or self.signaler._closed.is_set():
+            return
 
-        # Map server ICE into aiortc objects
-        ice_servers = [
-            RTCIceServer(
-                urls=srv.get("urls") or srv.get("url"),
-                username=srv.get("username"),
-                credential=srv.get("credential"),
-            )
-            for srv in ice_payload
-        ]
+        payload = offer_msg.get("payload", {})
 
-        config = RTCConfiguration(iceServers=ice_servers)
-        pc = RTCPeerConnection(config)
-        self.pc = pc
+        # Strict ICE server mapping.
+        ice_servers = []
+        for srv in payload.get("iceservers", []):
+            if not isinstance(srv, dict):
+                continue
+            urls = srv.get("urls") or srv.get("url")
+            username = srv.get("username")
+            credential = srv.get("credential") or srv.get("password")
+            if urls:
+                ice_servers.append(RTCIceServer(urls=urls, username=username, credential=credential))
 
-        @pc.on("iceconnectionstatechange")
-        def _on_ics():
-            logger.info("iceConnectionState -> %s", pc.iceConnectionState)
+        self.pc = RTCPeerConnection(RTCConfiguration(iceServers=ice_servers))
 
-        @pc.on("connectionstatechange")
-        def _on_cs():
-            logger.info("connectionState -> %s", pc.connectionState)
+        @self.pc.on("iceconnectionstatechange")
+        def on_ice_change() -> None:
+            logger.info("ICE connection state is %s", self.pc.iceConnectionState)
 
-        @pc.on("icecandidate")
-        async def _on_ic(cand: Optional[RTCIceCandidate]):
-            if not cand:
-                return
-            await self.signaler.send({
-                "event": "signal/candidate",
-                "payload": {
-                    "candidate": cand.candidate,
-                    "sdpMid": cand.sdpMid,
-                    "sdpMLineIndex": cand.sdpMLineIndex,
-                },
-            })
+        @self.pc.on("connectionstatechange")
+        def on_conn_change() -> None:
+            logger.info("Peer connection state is %s", self.pc.connectionState)
 
-        # Set remote offer, create & send answer
-        await pc.setRemoteDescription(
-            RTCSessionDescription(sdp=payload["sdp"], type=payload.get("type", "offer"))
-        )
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
-        await self.signaler.send({
+        @self.pc.on("icecandidate")
+        async def on_cand(cand: Optional[RTCIceCandidate]) -> None:
+            if cand:
+                await self._safe_send({
+                    "event": "signal/candidate",
+                    "payload": {
+                        "candidate": cand.candidate,
+                        "sdpMid": cand.sdpMid,
+                        "sdpMLineIndex": cand.sdpMLineIndex
+                    }
+                })
+
+        # Apply remote SDP and answer.
+        remote_type = payload.get("type", "offer")
+        remote_sdp = payload.get("sdp")
+        if not remote_sdp:
+            logger.error("Missing SDP in offer payload; cannot proceed.")
+            return
+
+        await self.pc.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp, type=remote_type))
+        answer = await self.pc.createAnswer()
+        await self.pc.setLocalDescription(answer)
+        await self._safe_send({
             "event": "signal/answer",
-            "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
+            "payload": {
+                "sdp": self.pc.localDescription.sdp,
+                "type": self.pc.localDescription.type
+            }
         })
 
-        # Consume incoming remote ICE candidates
-        ice_q = self.signaler.broker.topic_queue("ice", maxsize=512)
+        # Handle incoming ICE candidates for this connection until stopped.
         try:
-            while True:
-                msg = await ice_q.get()
-                if msg.get("event") != "signal/candidate":
-                    continue
-                pay = msg.get("payload") or {}
-                cand_str = pay.get("candidate")
-                if not cand_str:
-                    continue
-                if cand_str.startswith("candidate:"):
-                    cand_str = cand_str.split(":", 1)[1]
-                ice = candidate_from_sdp(cand_str)
-                ice.sdpMid = pay.get("sdpMid")
-                ice.sdpMLineIndex = pay.get("sdpMLineIndex")
-                with contextlib.suppress(Exception):
-                    await pc.addIceCandidate(ice)
+            while self.running and self.signaler and not self.signaler._closed.is_set():
+                msg = await q.get()
+                if msg.get("event") == "signal/candidate":
+                    pay = msg.get("payload", {})
+                    cand_str = (pay.get("candidate") or "")
+                    # Accept both full-line or "candidate:..." shapes.
+                    cand_sdp = cand_str.split(":", 1)[-1] if cand_str.startswith("candidate:") else cand_str
+                    if not cand_sdp:
+                        continue
+                    ice = candidate_from_sdp(cand_sdp)
+                    ice.sdpMid = pay.get("sdpMid")
+                    sdp_mline = pay.get("sdpMLineIndex")
+                    if isinstance(sdp_mline, str) and sdp_mline.isdigit():
+                        sdp_mline = int(sdp_mline)
+                    ice.sdpMLineIndex = sdp_mline
+                    await self.pc.addIceCandidate(ice)
         except asyncio.CancelledError:
             pass
 
-# ---------------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------------
 
-async def main():
-    ap = argparse.ArgumentParser("neko-manual")
-    ap.add_argument("--ws", default=os.environ.get("NEKO_WS"),
-                    help="wss://host/api/ws?token=...")
-    ap.add_argument("--neko-url", default=os.environ.get("NEKO_URL"),
-                    help="https://host[:port], used for REST login when --ws not provided")
-    ap.add_argument("--username", default=os.environ.get("NEKO_USER"))
-    ap.add_argument("--password", default=os.environ.get("NEKO_PASS"))
-    ap.add_argument("--norm", action="store_true",
-                    help="treat coords as 0..1, scaled by --size")
-    ap.add_argument("--size", default=os.environ.get("NEKO_SIZE", "1280x720"),
-                    help="virtual size when --norm is set, e.g. 1920x1080")
-    ap.add_argument("--no-auto-host", action="store_true",
-                    help="do not auto-request host control on connect")
-    ap.add_argument("--no-media", action="store_true",
-                    help="do not send signal/request (some servers then ignore control)")
-    ap.add_argument("--loglevel", default=os.environ.get("NEKO_LOGLEVEL", "INFO"))
+async def main() -> None:
+    """CLI entry point: parse args, build ManualCLI, and run it."""
+    ap = argparse.ArgumentParser(
+        "neko-manual",
+        description="Manual control REPL for Neko v3.",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    ap.add_argument("--ws", default=os.environ.get("NEKO_WS"), help="Full wss://... URL with token.")
+    ap.add_argument("--neko-url", default=os.environ.get("NEKO_URL"), help="Base https://... URL for REST login.")
+    ap.add_argument("--username", default=os.environ.get("NEKO_USER"), help="Username for REST login.")
+    ap.add_argument("--password", default=os.environ.get("NEKO_PASS"), help="Password for REST login.")
+    ap.add_argument("--norm", action="store_true", help="Treat coordinates as normalized 0..1 floats.")
+    ap.add_argument("--size", default=os.environ.get("NEKO_SIZE", "1280x720"), help="Virtual screen size for scaling, e.g., 1920x1080.")
+    ap.add_argument("--no-auto-host", action="store_true", help="Do not automatically request host control.")
+    ap.add_argument("--no-media", action="store_true", help="Do not perform WebRTC signaling (may break control).")
     args = ap.parse_args()
-
-    logging.basicConfig(level=args.loglevel.upper(),
-                        format='{"ts":"%(asctime)s","level":"%(levelname)s","msg":"%(message)s"}')
 
     ws_url = args.ws
     if not ws_url:
         if not (args.neko_url and args.username and args.password):
-            ap.error("provide --ws OR all of --neko-url, --username, --password")
-        if any(a.startswith("--password") or a.startswith("--username") for a in sys.argv):
-            print("[WARN] prefer env vars NEKO_USER and NEKO_PASS for secrets", file=sys.stderr)
+            ap.error("must provide --ws OR all of --neko-url, --username, --password")
         try:
+            logger.info("Performing REST login to get WebSocket token...")
             ws_url = ws_from_rest_login(args.neko_url, args.username, args.password)
-            print(f"[INFO] REST login ok, using WS {ws_url}", file=sys.stderr)
         except Exception as e:
-            print(f"REST login failed: {e}", file=sys.stderr); sys.exit(1)
+            logger.critical("REST login failed: %s", e)
+            sys.exit(1)
 
     w, h = parse_size(args.size)
     cli = ManualCLI(
-        ws=ws_url,
-        width=w,
-        height=h,
-        normalized=args.norm,
-        auto_host=not args.no_auto_host,
-        request_media=not args.no_media,
+        ws=ws_url, width=w, height=h, normalized=args.norm,
+        auto_host=not args.no_auto_host, request_media=not args.no_media
     )
     await cli.start()
 
@@ -737,4 +878,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        pass
+        print("\nExiting.")

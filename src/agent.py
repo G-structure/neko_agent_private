@@ -213,6 +213,7 @@ def resize_and_validate_image(image:Image.Image) -> Image.Image:
         logger.info(f"Resized {ow}×{oh}→{nw}×{nh}")
     return image
 
+#TODO write pytests for function pil_from_frame
 def pil_from_frame(frame):
     """Converts a video frame to a validated PIL Image.
 
@@ -291,6 +292,7 @@ def save_atomic(img: Image.Image, path: str) -> None:
             os.unlink(tmp_path)
         raise
 
+#TODO write pytest for function frame_to_pil_image
 def frame_to_pil_image(frame:VideoStreamTrack) -> Image.Image:
     """Converts a video frame from `aiortc.VideoStreamTrack` to a PIL Image.
 
@@ -320,6 +322,8 @@ def frame_to_pil_image(frame:VideoStreamTrack) -> Image.Image:
         logger.error(f"Error decoding or validating frame: {e}")
         raise
 
+#TODO there is a bug in this function, can you find it ;)
+#TODO write pytests for function draw_action_markers
 def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> Image.Image:
     """Draw red markers on the image to visualize the action.
 
@@ -645,7 +649,7 @@ class WebRTCFrameSource(FrameSource):
         async with self.lock:
             return self.image.copy() if self.image else None
 
-
+#TODO read through and test this class LiteFrameSource
 class LiteFrameSource(FrameSource):
     """Frame source for WebSocket-lite mode streaming base64 images."""
 

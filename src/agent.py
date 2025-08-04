@@ -12,6 +12,7 @@ import websockets
 import requests
 import base64
 import io
+import tempfile
 from aiortc import (
     RTCConfiguration, RTCIceServer, RTCPeerConnection,
     RTCSessionDescription, RTCIceCandidate, VideoStreamTrack
@@ -84,6 +85,24 @@ _NAV_SYSTEM = (
     "Position might be [[x1,y1],[x2,y2]] for range actions. "
     "Do NOT output extra keys or commentary."
 )
+# Pointer button codes (1=left, 2=middle, 3=right)
+BUTTON_CODES = {"left": 1, "middle": 2, "right": 3}
+# Minimal X11-style keysyms
+KEYSYM = {
+    "Enter": 65293, "Backspace": 65288, "Tab": 65289, "Escape": 65307,
+    "ArrowLeft": 65361, "ArrowUp": 65362, "ArrowRight": 65363, "ArrowDown": 65364,
+    "Control": 65507, "Shift": 65505, "Alt": 65513, "Meta": 65515,
+}
+
+def text_keysym(ch: str) -> int:
+    if ch == " ":
+        return 32
+    if len(ch) == 1 and ch.isprintable():
+        return ord(ch)
+    return 0
+
+def name_keysym(name: str) -> int:
+    return KEYSYM.get(name, text_keysym(name[:1]) if name else 0)
 
 frames_received    = Counter("neko_frames_received_total",    "Total video frames received")
 actions_executed   = Counter("neko_actions_executed_total",   "Actions executed by type", ["action_type"])
@@ -242,25 +261,33 @@ def pil_from_frame(frame):
         logger.error(f"Failed to convert frame to PIL image: {e}")
         raise ValueError(f"Frame conversion failed: {e}") from e
 
-def save_atomic(img, path):
-    """Save image atomically to prevent truncated files.
-
-    This function saves an image to a temporary file first, then
-    atomically moves it to the target path.
-
-    :param img: The PIL Image to save.
-    :param path: The target path to save the image to.
-    """
-    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+def save_atomic(img: Image.Image, path: str) -> None:
+    """Atomically save a PIL Image to path with fsync and debug logging."""
+    target_dir = os.path.dirname(path) or os.getcwd()
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        suffix=".tmp",
+        prefix=os.path.basename(path) + ".",
+        dir=target_dir,
+        delete=False,
+    ) as tf:
+        tmp_path = tf.name
+        img.save(tf, format="PNG")
+        tf.flush()
+        os.fsync(tf.fileno())
     try:
-        img.save(tmp, format="PNG")
-        os.replace(tmp, path)  # atomic on POSIX
-        logger.info(f"Saved frame atomically to {path}")
+        os.replace(tmp_path, path)
+        dir_fd = os.open(target_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        logger.debug(f"Saved frame atomically to {path}")
     except Exception as e:
-        # Clean up temporary file if it exists
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise e
+        logger.error(f"Failed to save frame atomically to {path}: {e}", exc_info=True)
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 def frame_to_pil_image(frame:VideoStreamTrack) -> Image.Image:
     """Converts a video frame from `aiortc.VideoStreamTrack` to a PIL Image.
@@ -888,7 +915,7 @@ class NekoAgent:
                 await self.signaler.connect_with_backoff()
 
                 # Initial control plane requests
-                await self.signaler.send({"event": "control/request_host"})
+                await self.signaler.send({"event": "control/request"})
                 await self._setup_media()  # decides lite vs WebRTC, sets frame_source
 
                 # Start per-topic consumers and the main navigation loop
@@ -1212,67 +1239,165 @@ class NekoAgent:
             await self._execute_action(act, original_img.size)
         return act
 
+    from typing import Dict, Any, Tuple, List
+
     async def _execute_action(self, action: Dict[str, Any], size: Tuple[int, int]) -> None:
-        """Executes a given action by sending control commands via WebSocket.
+        """Executes a given action by emitting Neko v3 control events.
 
-        This internal method translates a structured action dictionary
-        (e.g., CLICK, INPUT, SWIPE) into a series of WebSocket control messages
-        sent to the Neko server. Coordinates are clamped to the screen
-        dimensions to prevent out-of-bounds errors.
+        Translates a structured navigation `action` into WebSocket control
+        messages understood by the Neko server. Uses pixel coordinates (from
+        normalized inputs) and the current protocol:
 
-        :param action: The action dictionary to execute.
+          • Pointer move:  event="control/move",       payload={"x":int,"y":int}
+          • Mouse button:  event="control/buttonpress" (or down/up),
+                           payload={"x":int,"y":int,"code":1|2|3}
+                           (1=left, 2=middle, 3=right)
+          • Keyboard:      event="control/keypress" (or keydown/keyup),
+                           payload={"keysym":int}  (X11 keysyms; ASCII for printable)
+          • Scroll:        event="control/scroll",    payload={"direction":str[, "amount":int]}
+
+        :param action: The action dictionary (e.g., CLICK, INPUT, SWIPE, ENTER, SCROLL).
         :type action: Dict[str,Any]
-        :param size: The dimensions (width, height) of the screen image, used
-            to scale and clamp coordinates.
+        :param size: Current screen size (width, height) for pixel conversion.
         :type size: Tuple[int,int]
+        :returns: None
+        :rtype: None
         """
-        typ, val, pos = action.get("action"), action.get("value"), action.get("position")
+        typ  = action.get("action")
+        val  = action.get("value")
+        pos  = action.get("position")
 
-        def xy(pt):
-            x, y = int(pt[0] * size[0]), int(pt[1] * size[1])
+        def to_xy(norm_pt: List[float]) -> Tuple[int, int]:
+            x = int(norm_pt[0] * size[0])
+            y = int(norm_pt[1] * size[1])
             return clamp_xy(x, y, size)
 
-        if typ in ("CLICK", "TAP", "SELECT", "HOVER") and isinstance(pos, list) and len(pos) == 2:
-            x, y = xy(pos)
+        async def move(x: int, y: int) -> None:
             await self.signaler.send({"event": "control/move", "payload": {"x": x, "y": y}})
-            if typ in ("CLICK", "TAP"):
-                await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
-                await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
-        elif typ == "INPUT" and val and isinstance(pos, list) and len(pos) == 2:
-            x, y = xy(pos)
-            await self.signaler.send({"event": "control/move", "payload": {"x": x, "y": y}})
-            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
-            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
-            for ch in str(val):
-                code = ord(ch.upper())
-                await self.signaler.send({"event": "control/key", "payload": {"key": ch, "code": code, "state": "down"}})
-                await self.signaler.send({"event": "control/key", "payload": {"key": ch, "code": code, "state": "up"}})
-        elif typ == "ENTER":
-            for s in ({"key": "Enter", "code": 13, "state": "down"}, {"key": "Enter", "code": 13, "state": "up"}):
-                await self.signaler.send({"event": "control/key", "payload": s})
-        elif typ == "SCROLL" and val:
-            await self.signaler.send({"event": "control/scroll", "payload": {"direction": val}})
-        elif typ == "SWIPE" and isinstance(pos, list) and len(pos) == 2:
-            (x1, y1), (x2, y2) = xy(pos[0]), xy(pos[1])
-            await self.signaler.send({"event": "control/move", "payload": {"x": x1, "y": y1}})
-            await self.signaler.send({"event": "control/mouse", "payload": {"button": "left", "state": "down"}})
-            await self.signaler.send({"event": "control/move", "payload": {"x": x2, "y": y2}})
-            await self.signaler.send({"event": "control/mouse", "payload": {"button": "left", "state": "up"}})
-        elif typ == "SELECT_TEXT" and isinstance(pos, list) and len(pos) == 2:
-            (x1, y1), (x2, y2) = xy(pos[0]), xy(pos[1])
-            await self.signaler.send({"event": "control/move", "payload": {"x": x1, "y": y1}})
-            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "down"}})
-            await self.signaler.send({"event": "control/move", "payload": {"x": x2, "y": y2}})
-            await self.signaler.send({"event": "control/click", "payload": {"button": "left", "state": "up"}})
-        elif typ == "COPY":
-            logger.info("[COPY] to clipboard: %r", val)
-            for k in (("Control", 17), ("c", 67)):
-                await self.signaler.send({"event": "control/key", "payload": {"key": k[0], "code": k[1], "state": "down"}})
-                await self.signaler.send({"event": "control/key", "payload": {"key": k[0], "code": k[1], "state": "up"}})
-        elif typ == "ANSWER":
-            logger.info("[ANSWER] %r", val)
-        else:
+
+        async def button_press(x: int, y: int, button: str = "left") -> None:
+            code = BTN_CODE.get(button, 1)
+            await self.signaler.send({"event": "control/buttonpress", "payload": {"x": x, "y": y, "code": code}})
+
+        async def button_down(x: int, y: int, button: str = "left") -> None:
+            code = BTN_CODE.get(button, 1)
+            await self.signaler.send({"event": "control/buttondown", "payload": {"x": x, "y": y, "code": code}})
+
+        async def button_up(x: int, y: int, button: str = "left") -> None:
+            code = BTN_CODE.get(button, 1)
+            await self.signaler.send({"event": "control/buttonup", "payload": {"x": x, "y": y, "code": code}})
+
+        def keysym_for(ch_or_name: str) -> int:
+            # Named special keys first
+            if ch_or_name in KEYSYM:
+                return KEYSYM[ch_or_name]
+            # Single printable character → ASCII
+            if isinstance(ch_or_name, str) and len(ch_or_name) == 1 and ch_or_name.isprintable():
+                return ord(ch_or_name)
+            logger.debug("Unknown keysym for %r; falling back to 0", ch_or_name)
+            return 0
+
+        async def key_press(name_or_char: str) -> None:
+            ks = keysym_for(name_or_char)
+            if ks:
+                await self.signaler.send({"event": "control/keypress", "payload": {"keysym": ks}})
+
+        async def key_down(name_or_char: str) -> None:
+            ks = keysym_for(name_or_char)
+            if ks:
+                await self.signaler.send({"event": "control/keydown", "payload": {"keysym": ks}})
+
+        async def key_up(name_or_char: str) -> None:
+            ks = keysym_for(name_or_char)
+            if ks:
+                await self.signaler.send({"event": "control/keyup", "payload": {"keysym": ks}})
+
+        try:
+            # CLICK / TAP / SELECT / HOVER
+            if typ in {"CLICK", "TAP", "SELECT", "HOVER"} and isinstance(pos, list) and len(pos) == 2:
+                x, y = to_xy(pos)
+                await move(x, y)
+                if typ in {"CLICK", "TAP", "SELECT"}:
+                    btn = "left"
+                    if isinstance(val, str) and val.lower() in BTN_CODE:
+                        btn = val.lower()
+                    await button_press(x, y, btn)
+                return
+
+            # INPUT: focus then type characters (keypress per glyph)
+            if typ == "INPUT" and val and isinstance(pos, list) and len(pos) == 2:
+                x, y = to_xy(pos)
+                await move(x, y)
+                await button_press(x, y, "left")
+                for ch in str(val):
+                    if ch == "\n":
+                        await key_press("Enter")
+                    else:
+                        await key_press(ch)
+                return
+
+            # ENTER key
+            if typ == "ENTER":
+                await key_press("Enter")
+                return
+
+            # SCROLL (normalize direction + optional amount)
+            if typ == "SCROLL" and val:
+                direction = str(val).lower()
+                if direction not in {"down", "up", "left", "right"}:
+                    direction = "down"
+                payload: Dict[str, Any] = {"direction": direction}
+                amt = action.get("amount")
+                if isinstance(amt, int):
+                    payload["amount"] = amt
+                await self.signaler.send({"event": "control/scroll", "payload": payload})
+                return
+
+            # SWIPE (drag) from pos[0] -> pos[1]
+            if (
+                typ == "SWIPE"
+                and isinstance(pos, list) and len(pos) == 2
+                and all(isinstance(p, list) and len(p) == 2 for p in pos)
+            ):
+                x1, y1 = to_xy(pos[0])
+                x2, y2 = to_xy(pos[1])
+                await move(x1, y1)
+                await button_down(x1, y1, "left")
+                await move(x2, y2)
+                await button_up(x2, y2, "left")
+                return
+
+            # SELECT_TEXT (drag selection) pos[0] -> pos[1]
+            if (
+                typ == "SELECT_TEXT"
+                and isinstance(pos, list) and len(pos) == 2
+                and all(isinstance(p, list) and len(p) == 2 for p in pos)
+            ):
+                x1, y1 = to_xy(pos[0])
+                x2, y2 = to_xy(pos[1])
+                await move(x1, y1)
+                await button_down(x1, y1, "left")
+                await move(x2, y2)
+                await button_up(x2, y2, "left")
+                return
+
+            # COPY (Ctrl+C) — best-effort chord
+            if typ == "COPY":
+                await key_down("Control")
+                await key_press("c")
+                await key_up("Control")
+                logger.info("[COPY] value hint: %r", val)
+                return
+
+            # ANSWER is agent-internal (no control emission)
+            if typ == "ANSWER":
+                logger.info("[ANSWER] %r", val)
+                return
+
             logger.warning("Unsupported action: %r", action)
+
+        except Exception as e:
+            logger.error("Action execution failed: %s | action=%r", e, action, exc_info=True)
 
     async def _on_ice(self, cand: RTCIceCandidate) -> None:
         """Handles the generation of local ICE candidates and sends them
@@ -1299,36 +1424,75 @@ class NekoAgent:
         })
 
     async def _cleanup(self) -> None:
-        """Performs cleanup of WebRTC connections and associated resources.
+        """Gracefully tear down per-connection resources (idempotent).
 
-        This internal method is called to gracefully close the
-        `RTCPeerConnection`, stop any active tracks (e.g., video frames),
-        and close the WebSocket connection.
+        Order:
+          1) Try to release host over WS (if connected).
+          2) Stop media tracks, then close RTCPeerConnection.
+          3) Stop frame source task(s).
+          4) Close signaling WebSocket.
+          5) Null internal references.
+
+        Never raises; logs errors with stack traces for observability.
         """
-        # Cancel per-connection TaskGroup (if any)
-        if self._tg is not None:
-            self._tg = None  # TaskGroup auto-cancels on exit paths above
+        # Prevent concurrent/double cleanup
+        if getattr(self, "_cleaning", False):
+            return
+        self._cleaning = True
 
-        # Close WebRTC
-        if self.pc:
-            with contextlib.suppress(Exception):
-                await self.pc.close()
-            for s in self.pc.getSenders():
-                if getattr(s, "track", None):
-                    with contextlib.suppress(Exception):
-                        await s.track.stop()
-            self.pc = None
+        try:
+            # 0) Best-effort cancel any TaskGroup-managed tasks (defensive)
+            tg = getattr(self, "_tg", None)
+            self._tg = None  # TaskGroup auto-cancels on exit elsewhere; just drop ref.
 
-        # Stop frame source
-        if self.frame_source:
-            with contextlib.suppress(Exception):
-                await self.frame_source.stop()
-            self.frame_source = None
+            # 1) Politely release host, if WS is alive
+            try:
+                if getattr(self.signaler, "ws", None) and not self.signaler.ws.closed:
+                    await self.signaler.send({"event": "control/release"})
+            except Exception as e:
+                logger.debug("cleanup: control/release failed: %s", e, exc_info=True)
 
-        # Close WS last
-        if self.signaler.ws:
-            with contextlib.suppress(Exception):
-                await self.signaler.close()
+            # 2) WebRTC teardown: stop tracks, then close PC
+            pc = getattr(self, "pc", None)
+            if pc:
+                # Stop any local tracks (if we ever add senders/mic/cam)
+                try:
+                    for sender in pc.getSenders() or []:
+                        track = getattr(sender, "track", None)
+                        if track:
+                            with contextlib.suppress(Exception):
+                                await track.stop()
+                except Exception as e:
+                    logger.debug("cleanup: stopping sender tracks failed: %s", e, exc_info=True)
+
+                # Close the peer connection with a timeout
+                try:
+                    await asyncio.wait_for(pc.close(), timeout=5)
+                except Exception as e:
+                    logger.debug("cleanup: pc.close() failed/timed out: %s", e, exc_info=True)
+                finally:
+                    self.pc = None
+
+            # 3) Stop frame source (lite or WebRTC) if running
+            fs = getattr(self, "frame_source", None)
+            if fs:
+                try:
+                    await asyncio.wait_for(fs.stop(), timeout=3)
+                except Exception as e:
+                    logger.debug("cleanup: frame_source.stop() failed: %s", e, exc_info=True)
+                finally:
+                    self.frame_source = None
+
+            # 4) Close signaling WS last
+            sig = getattr(self, "signaler", None)
+            if sig and getattr(sig, "ws", None):
+                try:
+                    await asyncio.wait_for(sig.close(), timeout=5)
+                except Exception as e:
+                    logger.debug("cleanup: signaler.close() failed/timed out: %s", e, exc_info=True)
+
+        finally:
+            self._cleaning = False
 
     async def _on_track(self, track: VideoStreamTrack) -> None:
         """Handles incoming media tracks from the WebRTC PeerConnection.

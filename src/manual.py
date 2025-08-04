@@ -166,7 +166,7 @@ class Signaler:
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()
-        if self.ws and self.ws.open:
+        if self.ws and not getattr(self.ws, "closed", True):
             await self.ws.close()
 
     async def _read_loop(self) -> None:
@@ -406,7 +406,7 @@ class ManualCLI:
             # Build a fresh signaler and connect.
             self.signaler = Signaler(self.ws_url)
             await self.signaler.connect_with_backoff()
-            if not self.signaler.ws or not self.signaler.ws.open:
+            if not self.signaler.ws or getattr(self.signaler.ws, "closed", True):
                 # If we were asked to stop during backoff retries
                 if not self.running:
                     break
@@ -446,7 +446,7 @@ class ManualCLI:
                 await self.pc.close()
         self.pc = None
         # Close signaler (if still open)
-        if self.signaler and self.signaler.ws and self.signaler.ws.open:
+        if self.signaler and self.signaler.ws and not getattr(self.signaler.ws, "closed", True):
             with contextlib.suppress(Exception):
                 await self.signaler.close()
 

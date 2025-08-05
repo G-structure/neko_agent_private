@@ -29,6 +29,7 @@
               pkgs.ffmpeg
               pkgs.pkgconf
               pkgs.libvpx
+              pkgs.just
 
               # Python SRTP/ICE/RTCP libraries
               pkgs.python3Packages.pylibsrtp

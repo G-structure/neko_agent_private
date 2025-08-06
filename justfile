@@ -6,9 +6,10 @@ shell:
 
 # Launch the agent with a default task
 agent:
-    #!/usr/bin/env bash
-    cd "{{justfile_directory()}}"
-    nix develop --command bash -c 'NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/agent.py --task "search for pics of cats"'
+    NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/agent.py --task "search for pics of cats"
+#    #!/usr/bin/env bash
+#    cd "{{justfile_directory()}}"
+#    nix develop --command bash -c 'NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/agent.py --task "search for pics of cats"'
 
 # Launch the agent with a custom task
 agent-task task:
@@ -37,6 +38,10 @@ kill-all:
     #!/usr/bin/env bash
     pkill -f "python src/agent.py" || echo "No agent process found"
     pkill -f "python src/manual.py" || echo "No manual control process found"
+
+# Launch default browser at NEKO_URL
+browser:
+    open "$NEKO_URL"
 
 # Create necessary directories
 setup:

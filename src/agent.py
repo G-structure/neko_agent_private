@@ -637,6 +637,7 @@ class NekoAgent:
         self.loop = asyncio.get_event_loop()
         self.is_lite = False
         self._tg: Optional[asyncio.TaskGroup] = None
+        self._current_inference_task: Optional[asyncio.Future] = None
 
         # server/session awareness
         self.session_id: Optional[str] = None
@@ -650,8 +651,17 @@ class NekoAgent:
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        
+        def signal_handler(signum, frame=None):
+            sig_name = signal.Signals(signum).name
+            logger.info("🛑 Received %s signal - initiating clean shutdown...", sig_name)
+            self.shutdown.set()
+            # Cancel inference if it's running
+            if hasattr(self, '_current_inference_task') and self._current_inference_task:
+                self._current_inference_task.cancel()
+        
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, self.shutdown.set)
+            loop.add_signal_handler(sig, signal_handler, sig)
 
         while not self.shutdown.is_set():
             reconnects.inc()
@@ -675,16 +685,21 @@ class NekoAgent:
                 await self._setup_media(offer_msg)
 
                 # Now start consumers and main loop
-                async with asyncio.TaskGroup() as tg:
-                    self._tg = tg
-                    tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
-                    tg.create_task(self._consume_chat_topic())     # updates to nav task
-                    if not self.is_lite:
-                        tg.create_task(self._consume_ice_topic())
-                        tg.create_task(self._consume_control_topic())
-                    else:
-                        tg.create_task(self._consume_video_lite_topic())
-                    tg.create_task(self._main_loop())
+                try:
+                    async with asyncio.TaskGroup() as tg:
+                        self._tg = tg
+                        tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
+                        tg.create_task(self._consume_chat_topic())     # updates to nav task
+                        if not self.is_lite:
+                            tg.create_task(self._consume_ice_topic())
+                            tg.create_task(self._consume_control_topic())
+                        else:
+                            tg.create_task(self._consume_video_lite_topic())
+                        tg.create_task(self._main_loop())
+                except* asyncio.CancelledError:
+                    logger.info("🚫 Task group cancelled - cleaning up")
+                except* Exception as e:
+                    logger.error("❌ Task group error: %s", e, exc_info=True)
 
             except Exception as e:
                 logger.error("Connect/RTC error: %s", e, exc_info=True)
@@ -968,22 +983,31 @@ class NekoAgent:
     async def _main_loop(self) -> None:
         history: List[Dict[str, Any]] = []
         step = 0
-        while not self.shutdown.is_set() and step < self.max_steps:
-            navigation_steps.inc()
-            if not self.frame_source:
-                await asyncio.sleep(0.01); continue
-            img = await self.frame_source.get()
-            if img is None:
-                await asyncio.sleep(0.01); continue
-            # Resize for model while preserving action coords (we keep normalized)
-            img = resize_and_validate_image(img)
-            act = await self._navigate_once(img, history, step)
-            if not act or act.get("action") == "ANSWER":
-                break
-            history.append(act)
-            step += 1
-            await asyncio.sleep(0.01)
-        logger.info("Run complete: steps=%d", step)
+        try:
+            while not self.shutdown.is_set() and step < self.max_steps:
+                navigation_steps.inc()
+                if not self.frame_source:
+                    await asyncio.sleep(0.01); continue
+                img = await self.frame_source.get()
+                if img is None:
+                    await asyncio.sleep(0.01); continue
+                # Resize for model while preserving action coords (we keep normalized)
+                img = resize_and_validate_image(img)
+                act = await self._navigate_once(img, history, step)
+                if not act or act.get("action") == "ANSWER":
+                    break
+                history.append(act)
+                step += 1
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            logger.info("🚫 Navigation loop cancelled - shutting down gracefully")
+        except Exception as e:
+            logger.error("❌ Navigation loop error: %s", e, exc_info=True)
+        finally:
+            if self.shutdown.is_set():
+                logger.info("🏁 Agent shutdown requested: steps completed=%d", step)
+            else:
+                logger.info("Run complete: steps=%d", step)
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
         """Log inference progress every 2 seconds with elapsed time."""
@@ -1039,6 +1063,9 @@ class NekoAgent:
             
             future = self.loop.run_in_executor(None, lambda: self.model.generate(**inputs, max_new_tokens=128))
             
+            # Store reference for signal handler cancellation
+            self._current_inference_task = future
+            
             # Create progress logging task
             progress_task = asyncio.create_task(self._log_inference_progress(inference_start_time, step))
             
@@ -1062,8 +1089,17 @@ class NekoAgent:
                            step, end_timestamp, duration)
                 parse_errors.inc()
                 return None
+            except asyncio.CancelledError:
+                # Handle cancellation (from signal handler or timeout)
+                inference_end_time = time.time()
+                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
+                duration = inference_end_time - inference_start_time
+                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs", 
+                          step, end_timestamp, duration)
+                return None
             finally:
-                # Always cancel the progress logging task
+                # Clear the task reference and cancel progress logging
+                self._current_inference_task = None
                 progress_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await progress_task

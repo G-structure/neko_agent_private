@@ -1286,6 +1286,26 @@ class NekoAgent:
         logger.info("RTC: track=%s id=%s", track.kind, getattr(track, "id", "unknown"))
         if track.kind == "video" and isinstance(self.frame_source, WebRTCFrameSource):
             await self.frame_source.start(track)
+            
+            # Start RTCP keepalive for video track to prevent ICE timeout
+            if self.pc:
+                async def rtcp_keepalive():
+                    """Send periodic RTCP packets to prevent ICE timeout"""
+                    logger.info("Starting RTCP keepalive task")
+                    while self.pc and self.pc.connectionState in ("connected", "connecting"):
+                        try:
+                            # Get stats forces RTCP SR/RR packets to be sent
+                            stats = await self.pc.getStats()
+                            logger.debug("RTCP keepalive sent (got %d stats)", len(stats) if stats else 0)
+                        except Exception as e:
+                            logger.debug("RTCP keepalive failed: %s", e)
+                            break
+                        await asyncio.sleep(1.5)  # Every 1.5 seconds (must be < 2s server interval)
+                    logger.info("RTCP keepalive task ended")
+                
+                # Store task reference so we can clean it up
+                if not hasattr(self, '_rtcp_task'):
+                    self._rtcp_task = asyncio.create_task(rtcp_keepalive())
 
     def _parse_remote_candidate(self, payload: Dict[str, Any]) -> Optional[RTCIceCandidate]:
         cand_str = (payload or {}).get("candidate")
@@ -1309,6 +1329,12 @@ class NekoAgent:
         try:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
+
+            # Cancel RTCP keepalive task
+            if hasattr(self, '_rtcp_task'):
+                self._rtcp_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._rtcp_task
 
             # Best-effort unhost
             try:

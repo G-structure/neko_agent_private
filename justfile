@@ -20,24 +20,48 @@ agent-task task:
 # Force kill the agent script
 kill-agent:
     #!/usr/bin/env bash
-    pkill -f "python src/agent.py" || echo "No agent process found"
+    echo "Killing agent processes..."
+    ps aux | grep -E "(src/agent|just agent)" | grep -v grep
+    pkill -9 -f "python src/agent" || echo "No python agent process found"
+    pkill -9 -f "just agent" || echo "No just agent process found"
+    pkill -9 -f "src/agent.py" || echo "No agent.py process found"
+    sleep 1
+    echo "Remaining processes:"
+    ps aux | grep -E "(src/agent|just agent)" | grep -v grep || echo "No remaining agent processes"
 
 # Launch the manual control script
 manual:
-    #!/usr/bin/env bash
-    cd "{{justfile_directory()}}"
-    nix develop --command bash -c 'NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/manual.py'
+    NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko_manual.log" python src/manual.py
+#    #!/usr/bin/env bash
+#    cd "{{justfile_directory()}}"
+#    nix develop --command bash -c 'NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/manual.py'
 
 # Force kill the manual control script
 kill-manual:
     #!/usr/bin/env bash
-    pkill -f "python src/manual.py" || echo "No manual control process found"
+    echo "Killing manual processes..."
+    ps aux | grep -E "(src/manual|just manual)" | grep -v grep
+    pkill -9 -f "python src/manual" || echo "No python manual process found"
+    pkill -9 -f "just manual" || echo "No just manual process found"
+    pkill -9 -f "src/manual.py" || echo "No manual.py process found"
+    sleep 1
+    echo "Remaining processes:"
+    ps aux | grep -E "(src/manual|just manual)" | grep -v grep || echo "No remaining manual processes"
 
 # Force kill both agent and manual control scripts
 kill-all:
     #!/usr/bin/env bash
-    pkill -f "python src/agent.py" || echo "No agent process found"
-    pkill -f "python src/manual.py" || echo "No manual control process found"
+    echo "Killing all neko processes..."
+    ps aux | grep -E "(src/agent|src/manual|just agent|just manual)" | grep -v grep
+    pkill -9 -f "python src/agent" || echo "No python agent process found"
+    pkill -9 -f "just agent" || echo "No just agent process found"
+    pkill -9 -f "python src/manual" || echo "No python manual process found"
+    pkill -9 -f "just manual" || echo "No just manual process found"
+    pkill -9 -f "src/agent.py" || echo "No agent.py process found"
+    pkill -9 -f "src/manual.py" || echo "No manual.py process found"
+    sleep 1
+    echo "Remaining processes:"
+    ps aux | grep -E "(src/agent|src/manual|just agent|just manual)" | grep -v grep || echo "No remaining neko processes"
 
 # Launch default browser at NEKO_URL
 browser:
@@ -49,7 +73,7 @@ setup:
 
 # View the agent log
 log:
-    tail -f /Users/luc/projects/neko_agent/tmp/neko1.log
+    tail -f /Users/luc/projects/neko_agent/tmp/neko_agent.log
 
 # Show running neko processes
 ps:

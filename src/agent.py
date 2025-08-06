@@ -104,6 +104,8 @@ logging.basicConfig(
 )
 logging.getLogger("websockets").setLevel(logging.WARNING)
 logging.getLogger("aiortc").setLevel(logging.WARNING)
+logging.getLogger("aioice").setLevel(logging.WARNING)
+logging.getLogger("asyncio").setLevel(logging.ERROR)
 logger = logging.getLogger("neko_agent")
 
 # Optional file handler

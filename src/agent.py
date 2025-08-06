@@ -610,174 +610,6 @@ class LiteFrameSource(FrameSource):
         async with self._lock:
             return self.image.copy() if self.image else None
 
-# ----------------------
-# Robust Heartbeat Manager
-# ----------------------
-class HeartbeatManager:
-    """GIL-resilient heartbeat manager using separate process."""
-    
-    def __init__(self, ws_url: str, interval: float = 5.0):
-        self.ws_url = ws_url
-        self.interval = interval
-        self._process: Optional[multiprocessing.Process] = None
-        self._stop_event = multiprocessing.Event()
-        self._last_pong = multiprocessing.Value('d', time.time())
-        self._watchdog_thread: Optional[threading.Thread] = None
-        self._watchdog_stop = threading.Event()
-        
-    def start(self):
-        """Start heartbeat process and watchdog thread."""
-        if self._process and self._process.is_alive():
-            return
-            
-        self._stop_event.clear()
-        self._watchdog_stop.clear()
-        
-        # Start heartbeat process
-        self._process = multiprocessing.Process(
-            target=self._heartbeat_worker,
-            args=(self.ws_url, self.interval, self._stop_event, self._last_pong)
-        )
-        self._process.start()
-        
-        # Start watchdog thread
-        self._watchdog_thread = threading.Thread(target=self._watchdog_worker, daemon=True)
-        self._watchdog_thread.start()
-        
-        logger.info("Heartbeat manager started (PID: %d)", self._process.pid)
-        
-    def stop(self):
-        """Stop heartbeat process and watchdog thread."""
-        self._stop_event.set()
-        self._watchdog_stop.set()
-        
-        if self._process and self._process.is_alive():
-            self._process.join(timeout=5)
-            if self._process.is_alive():
-                logger.warning("Force terminating heartbeat process")
-                self._process.terminate()
-                self._process.join(timeout=2)
-                
-        if self._watchdog_thread and self._watchdog_thread.is_alive():
-            self._watchdog_thread.join(timeout=2)
-            
-        logger.info("Heartbeat manager stopped")
-        
-    def update_pong(self):
-        """Update last pong timestamp (called when heartbeat response received)."""
-        try:
-            with self._last_pong.get_lock():
-                self._last_pong.value = time.time()
-        except Exception as e:
-            logger.debug("Failed to update pong timestamp: %s", e)
-            
-    def _watchdog_worker(self):
-        """Monitor heartbeat health from main process."""
-        timeout_threshold = self.interval * 3  # 15s for 5s interval
-        
-        while not self._watchdog_stop.wait(timeout=2):
-            try:
-                with self._last_pong.get_lock():
-                    last_pong = self._last_pong.value
-                    
-                time_since_pong = time.time() - last_pong
-                
-                if time_since_pong > timeout_threshold:
-                    logger.error("⚠️ Heartbeat watchdog: No pong for %.1fs (threshold: %.1fs) - main thread may be blocked!", 
-                               time_since_pong, timeout_threshold)
-                elif time_since_pong > self.interval * 2:
-                    logger.warning("Heartbeat watchdog: Slow pong response (%.1fs ago)", time_since_pong)
-                    
-            except Exception as e:
-                logger.debug("Watchdog error: %s", e)
-                
-    @staticmethod
-    def _heartbeat_worker(ws_url: str, interval: float, stop_event, last_pong_value):
-        """Run heartbeat in separate process to avoid GIL blocking."""
-        import asyncio
-        import websockets
-        import json
-        import logging
-        import time
-        
-        # Configure logging for subprocess
-        logging.basicConfig(
-            level=logging.INFO,
-            format='[%(asctime)s] heartbeat-proc %(levelname)-7s - %(message)s',
-            datefmt='%H:%M:%S'
-        )
-        logger = logging.getLogger("heartbeat")
-        
-        async def heartbeat_loop():
-            ws = None
-            backoff = 1
-            
-            while not stop_event.is_set():
-                try:
-                    if not ws or ws.closed:
-                        logger.info("Connecting to %s", ws_url)
-                        ws = await websockets.connect(
-                            ws_url,
-                            ping_interval=None,  # We'll handle our own heartbeats
-                            ping_timeout=None,
-                            max_queue=64
-                        )
-                        backoff = 1
-                        
-                        # Update pong timestamp on successful connection
-                        with last_pong_value.get_lock():
-                            last_pong_value.value = time.time()
-                    
-                    # Send heartbeat
-                    await ws.send(json.dumps({"event": "client/heartbeat"}))
-                    logger.debug("Sent heartbeat")
-                    
-                    # Try to receive any pending messages (including heartbeat responses)
-                    try:
-                        while True:
-                            msg = await asyncio.wait_for(ws.recv(), timeout=0.1)
-                            try:
-                                data = json.loads(msg)
-                                if data.get("event") == "system/heartbeat":
-                                    # Update pong timestamp
-                                    with last_pong_value.get_lock():
-                                        last_pong_value.value = time.time()
-                                    logger.debug("Received heartbeat pong")
-                            except (json.JSONDecodeError, KeyError):
-                                pass
-                    except asyncio.TimeoutError:
-                        pass  # No messages to receive, continue
-                    
-                    # Wait for next heartbeat
-                    for _ in range(int(interval * 10)):
-                        if stop_event.is_set():
-                            break
-                        await asyncio.sleep(0.1)
-                        
-                except websockets.ConnectionClosed as e:
-                    logger.warning("WebSocket closed: %s - reconnecting in %ds", e, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30)
-                    ws = None
-                except Exception as e:
-                    logger.error("Heartbeat error: %s - retrying in %ds", e, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30)
-                    ws = None
-                    
-            if ws:
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
-                    
-            logger.info("Heartbeat process stopped")
-            
-        # Run the heartbeat loop
-        try:
-            asyncio.run(heartbeat_loop())
-        except Exception as e:
-            logger.error("Heartbeat worker failed: %s", e)
 
 # ----------------------
 # Agent
@@ -815,7 +647,6 @@ class NekoAgent:
         # server/session awareness
         self.session_id: Optional[str] = None
         self.screen_size: Tuple[int,int] = (1280, 720)
-        self._heartbeat_manager: Optional[HeartbeatManager] = None
 
         self.sys_prompt = _NAV_SYSTEM.format(
             _APP=self.nav_mode,
@@ -842,11 +673,6 @@ class NekoAgent:
             reconnects.inc()
             try:
                 await self.signaler.connect_with_backoff()
-
-                # Start robust heartbeat manager immediately after connection
-                if not self._heartbeat_manager:
-                    self._heartbeat_manager = HeartbeatManager(self.signaler.url, interval=4.0)  # 4s < 10s server timeout
-                self._heartbeat_manager.start()
 
                 # Request media and host on connect
                 await self.signaler.send({"event": "signal/request", "payload": {"video": {}, "audio": {} if self.audio else {}}})
@@ -1193,12 +1019,9 @@ class NekoAgent:
                 ev = msg.get("event","")
                 payload = msg.get("payload", {})
 
-                # Heartbeat reply - notify the heartbeat manager
+                # Heartbeat reply - respond immediately with high priority
                 if ev == "system/heartbeat":
-                    if self._heartbeat_manager:
-                        self._heartbeat_manager.update_pong()
-                    # Still send reply through main connection for compatibility
-                    await self.signaler.send({"event": "client/heartbeat"})
+                    asyncio.create_task(self._respond_heartbeat_direct())
                     continue
 
                 # Initial session metadata
@@ -1269,6 +1092,28 @@ class NekoAgent:
                     self.nav_task = task_update
         except asyncio.CancelledError:
             pass
+
+    async def _respond_heartbeat_direct(self) -> None:
+        """Send heartbeat response immediately, bypassing send queue for high priority."""
+        try:
+            if self.signaler.ws and not self.signaler.ws.closed:
+                # Direct WebSocket send - skip the queue entirely
+                await asyncio.wait_for(
+                    self.signaler.ws.send(json.dumps({"event": "client/heartbeat"})),
+                    timeout=1.0  # Fail fast if blocked
+                )
+                logger.debug("Heartbeat sent immediately via direct WebSocket")
+        except Exception as e:
+            logger.warning("Direct heartbeat failed: %s", e)
+            # Fallback: try queue method as last resort
+            try:
+                await asyncio.wait_for(
+                    self.signaler.send({"event": "client/heartbeat"}),
+                    timeout=0.5
+                )
+                logger.debug("Heartbeat sent via fallback queue method")
+            except Exception as fallback_error:
+                logger.error("Heartbeat fallback also failed: %s", fallback_error)
 
     # --- Main loop: observe -> decide -> act
     async def _main_loop(self) -> None:
@@ -1601,10 +1446,6 @@ class NekoAgent:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
 
-            # Stop robust heartbeat manager
-            if self._heartbeat_manager:
-                self._heartbeat_manager.stop()
-                self._heartbeat_manager = None
 
             # Cancel RTCP keepalive task
             if hasattr(self, '_rtcp_task'):

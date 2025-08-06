@@ -35,6 +35,7 @@ import shlex
 import asyncio
 import logging
 import argparse
+import contextlib
 from typing import Dict, Any, Tuple, Optional, Set
 
 import requests
@@ -53,11 +54,21 @@ from aiortc.sdp import candidate_from_sdp
 # ---
 # Configure Logging
 # ---
-logging.basicConfig(
-    level=os.environ.get("NEKO_LOGLEVEL", "INFO"),
-    format='[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
-    datefmt='%H:%M:%S'
-)
+log_file = os.environ.get("NEKO_LOGFILE")
+if log_file:
+    logging.basicConfig(
+        level=os.environ.get("NEKO_LOGLEVEL", "INFO"),
+        format='[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
+        datefmt='%H:%M:%S',
+        filename=log_file,
+        filemode='a'
+    )
+else:
+    logging.basicConfig(
+        level=os.environ.get("NEKO_LOGLEVEL", "INFO"),
+        format='[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
+        datefmt='%H:%M:%S'
+    )
 logging.getLogger("websockets").setLevel(logging.WARNING)
 logging.getLogger("aiortc").setLevel(logging.WARNING)
 logger = logging.getLogger("neko_manual")
@@ -139,6 +150,20 @@ class Signaler:
         self._sendq: asyncio.Queue = asyncio.Queue(maxsize=256)
         self.broker = Broker()
         self._closed = asyncio.Event()
+        
+    async def _cleanup_tasks(self) -> None:
+        """Clean up any existing tasks before reconnecting.
+        
+        :return: None
+        :rtype: None
+        """
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        # Wait for tasks to actually finish
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
 
     async def connect_with_backoff(self) -> "Signaler":
         """Connect with exponential backoff and start background loops.
@@ -149,8 +174,15 @@ class Signaler:
         backoff = 1
         while not self._closed.is_set():
             try:
+                # Clean up any existing tasks before reconnecting
+                await self._cleanup_tasks()
+                
                 self.ws = await websockets.connect(self.url, **self.wsopts)
                 logger.info("WebSocket connected to %s", self.url)
+                
+                # Clear the closed event for this new connection
+                self._closed.clear()
+                
                 self._tasks.add(asyncio.create_task(self._read_loop(), name="ws-read"))
                 self._tasks.add(asyncio.create_task(self._send_loop(), name="ws-send"))
                 return self
@@ -163,15 +195,27 @@ class Signaler:
     async def close(self) -> None:
         """Stop loops and close the connection."""
         self._closed.set()
+        
+        # Cancel all tasks first
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()
+        
+        # Wait for tasks to complete cancellation
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        
+        # Then close WebSocket
         if self.ws and not getattr(self.ws, "closed", True):
-            await self.ws.close()
+            with contextlib.suppress(Exception):
+                await self.ws.close()
 
     async def _read_loop(self) -> None:
         try:
+            logger.debug("Read loop started, waiting for messages...")
             async for raw in self.ws:
+                logger.debug("Received message: %s", raw[:100] if len(raw) > 100 else raw)
                 try:
                     msg = json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
@@ -179,7 +223,8 @@ class Signaler:
                     continue
                 self.broker.publish(msg)
         except (websockets.ConnectionClosedError, websockets.ConnectionClosedOK) as e:
-            logger.warning("WS connection closed: %s", e)
+            logger.warning("WS connection closed in read loop: %s (code=%s, reason=%s)", 
+                          e, getattr(e, "code", None), getattr(e, "reason", None))
         except asyncio.CancelledError:
             logger.info("WS read loop cancelled.")
         finally:
@@ -265,7 +310,7 @@ def parse_size(s: str) -> Tuple[int, int]:
         return int(w), int(h)
     raise ValueError("size must look like 1280x720")
 
-def ws_from_rest_login(neko_url: str, username: str, password: str, *, timeout: float = 10.0) -> str:
+def ws_from_rest_login(neko_url: str, username: str, password: str, *, timeout: float = 10.0) -> Tuple[str, str, str]:
     """Perform REST login and derive a WS URL with token.
 
     :param neko_url: Base https://... for the Neko server.
@@ -276,8 +321,8 @@ def ws_from_rest_login(neko_url: str, username: str, password: str, *, timeout: 
     :type password: str
     :param timeout: HTTP timeout in seconds.
     :type timeout: float
-    :return: ws(s)://.../api/ws?token=...
-    :rtype: str
+    :return: (ws_url, base_url, token) tuple
+    :rtype: Tuple[str, str, str]
     """
     base = neko_url.rstrip("/")
     login_url = f"{base}/api/login"
@@ -288,7 +333,8 @@ def ws_from_rest_login(neko_url: str, username: str, password: str, *, timeout: 
         raise RuntimeError("REST login successful, but no token in response")
     host = base.split("://", 1)[-1].rstrip("/")
     scheme = "wss" if base.startswith("https") else "ws"
-    return f"{scheme}://{host}/api/ws?token={tok}"
+    ws_url = f"{scheme}://{host}/api/ws?token={tok}"
+    return ws_url, base, tok
 
 def name_keysym(name: str) -> int:
     """Map a key name (case-insensitive) or single character to a keysym code.
@@ -337,13 +383,15 @@ class ManualCLI:
     :ivar _cury: Last cursor Y used for button events.
     :vartype _cury: int
     """
-    def __init__(self, ws: str, width: int, height: int, normalized: bool, auto_host: bool, request_media: bool):
+    def __init__(self, ws: str, width: int, height: int, normalized: bool, auto_host: bool, request_media: bool, base_url: Optional[str] = None, token: Optional[str] = None):
         self.ws_url = ws
         self.width = width
         self.height = height
         self.normalized = normalized
         self.auto_host = auto_host
         self.request_media = request_media
+        self.base_url = base_url
+        self.token = token
         self.signaler: Optional[Signaler] = None
         self.running = True
         self._tasks: Set[asyncio.Task] = set()
@@ -403,34 +451,46 @@ class ManualCLI:
     async def _connection_manager(self) -> None:
         """Maintain a live connection; reconnect on drop with backoff."""
         while self.running:
-            # Build a fresh signaler and connect.
-            self.signaler = Signaler(self.ws_url)
+            # Don't create a new signaler each time - reuse the existing one
+            if not self.signaler:
+                self.signaler = Signaler(self.ws_url)
+            
             await self.signaler.connect_with_backoff()
+            
             if not self.signaler.ws or getattr(self.signaler.ws, "closed", True):
-                # If we were asked to stop during backoff retries
                 if not self.running:
                     break
                 await asyncio.sleep(1.0)
                 continue
 
-            # Initial requests after (re)connect.
-            if self.request_media:
-                await self._safe_send({"event": "signal/request", "payload": {"video": {}, "audio": {}}})
-            if self.auto_host:
-                await self._safe_send({"event": "control/request"})
+            # Send initial messages with error handling
+            try:
+                # Initial requests after (re)connect
+                if self.request_media:
+                    await self._safe_send({"event": "signal/request", "payload": {"video": {}, "audio": {}}})
+                if self.auto_host:
+                    await self._safe_send({"event": "control/request"})
+                
+                # Only start tasks if connection is still open
+                if self.signaler.ws and not getattr(self.signaler.ws, "closed", True):
+                    self._tasks.add(asyncio.create_task(self._event_logger(), name="event-logger"))
+                    self._tasks.add(asyncio.create_task(self._consume_signaling(), name="signal-consumer"))
+                    logger.info("Connected to Neko server")
+                else:
+                    logger.warning("Connection closed before tasks could start")
+                    continue
+                    
+            except Exception as e:
+                logger.error("Failed to send initial messages: %s", e)
+                await self._teardown_connection()
+                await asyncio.sleep(0.5)
+                continue
 
-            # Start per-connection tasks (logger + signaling consumer).
-            self._tasks.add(asyncio.create_task(self._event_logger(), name="event-logger"))
-            self._tasks.add(asyncio.create_task(self._consume_signaling(), name="signal-consumer"))
-
-            print("\033[92m[connected]\033[0m")
-
-            # Wait until this connection is closed.
+            # Wait until this connection is closed
             await self.signaler._closed.wait()
-
-            print("\033[91m[disconnected — attempting to reconnect]\033[0m")
+            
+            logger.warning("Disconnected — attempting to reconnect")
             await self._teardown_connection()
-            # Small delay before next reconnect attempt to avoid hot loop.
             await asyncio.sleep(0.5)
 
     async def _teardown_connection(self) -> None:
@@ -446,14 +506,14 @@ class ManualCLI:
                 await self.pc.close()
         self.pc = None
         # Close signaler (if still open)
-        if self.signaler and self.signaler.ws and not getattr(self.signaler.ws, "closed", True):
+        if self.signaler:
             with contextlib.suppress(Exception):
                 await self.signaler.close()
 
     async def _safe_send(self, msg: Dict[str, Any]) -> None:
         """Send a message if connected; otherwise warn."""
         if not self.signaler or self.signaler._closed.is_set():
-            print("\033[91m[not connected]\033[0m")
+            logger.warning("Not connected")
             return
         await self.signaler.send(msg)
 
@@ -522,6 +582,18 @@ class ManualCLI:
         if cmd == "swipe":
             await self._handle_swipe(rest)
             return
+        if cmd == "force-take":
+            await self._safe_send({"event": "admin/control"})
+            return
+        if cmd == "force-release":
+            await self._safe_send({"event": "admin/release"})
+            return
+        if cmd == "kick":
+            await self._handle_kick(rest)
+            return
+        if cmd == "sessions":
+            await self._handle_sessions()
+            return
         print(f"\033[91mUnknown command: {cmd}. Try 'help'.\033[0m")
 
     def _print_help(self) -> None:
@@ -533,6 +605,11 @@ class ManualCLI:
   \033[94munhost\033[0m                       Release host control.
   \033[94msize [WxH]\033[0m                   Show or set virtual screen size for normalized coordinates.
   \033[94mraw '<json>'\033[0m                 Send a raw JSON message to the WebSocket.
+
+  \033[91mforce-take\033[0m                   Force take host control (admin only).
+  \033[91mforce-release\033[0m                Force release host control (admin only).
+  \033[91mkick <sessionId>\033[0m             Force kick a session by ID (admin only).
+  \033[91msessions\033[0m                     List all connected users and their session IDs.
 
   \033[92mmove X Y\033[0m                     Move pointer to coordinates (pixels, or 0..1 if --norm).
   \033[92mclick [btn]\033[0m                  Click a button (left, right, middle) at current location.
@@ -632,6 +709,54 @@ class ManualCLI:
         await self._safe_send({"event": "control/move", "payload": {"x": p2[0], "y": p2[1]}})
         await self._button_up("left")
 
+    async def _handle_kick(self, args) -> None:
+        if not args:
+            print("usage: kick <sessionId>")
+            return
+        session_id = args[0]
+        await self._safe_send({"event": "admin/kick", "payload": {"id": session_id}})
+
+    async def _handle_sessions(self) -> None:
+        if not self.base_url or not self.token:
+            print("\033[91mSessions command requires REST API access (login with --neko-url credentials)\033[0m")
+            return
+        
+        try:
+            sessions_url = f"{self.base_url}/api/sessions"
+            headers = {"Authorization": f"Bearer {self.token}"}
+            
+            # Use asyncio.to_thread to make the blocking requests call non-blocking
+            response = await asyncio.to_thread(requests.get, sessions_url, headers=headers, timeout=10.0)
+            response.raise_for_status()
+            
+            sessions_data = response.json()
+            
+            print("\033[1mConnected Sessions:\033[0m")
+            connected_count = 0
+            
+            for session in sessions_data:
+                session_id = session.get("id", "unknown")
+                profile = session.get("profile", {})
+                state = session.get("state", {})
+                username = profile.get("name", "unknown")
+                is_connected = state.get("is_connected", False)
+                
+                if is_connected:
+                    connected_count += 1
+                    is_host = state.get("is_host", False)
+                    host_indicator = " \033[93m[HOST]\033[0m" if is_host else ""
+                    print(f"  \033[92m{session_id}\033[0m - {username}{host_indicator}")
+            
+            if connected_count == 0:
+                print("  \033[93mNo connected sessions found\033[0m")
+            else:
+                print(f"\nTotal connected: {connected_count}")
+                
+        except requests.RequestException as e:
+            print(f"\033[91mFailed to fetch sessions: {e}\033[0m")
+        except Exception as e:
+            print(f"\033[91mError processing sessions: {e}\033[0m")
+
     async def _button_press(self, button: str) -> None:
         await self._safe_send({"event": "control/buttonpress", "payload": {"x": self._curx, "y": self._cury, "code": BUTTON_CODES.get(button, 1)}})
 
@@ -679,21 +804,20 @@ class ManualCLI:
 
                 # Heartbeat reply (kept here so it survives reconnects).
                 if ev == "system/heartbeat":
+                    # Send heartbeat and flush immediately to avoid disconnects
                     await self._safe_send({"event": "client/heartbeat"})
+                    # Force flush by sending a no-op message with empty payload
+                    # to ensure the send queue is processed promptly
+                    if self.signaler and self.signaler._sendq:
+                        try:
+                            # Put a no-op message and immediately get it to flush send queue
+                            await self.signaler._sendq.put({"event": "client/noop", "payload": {}})
+                        except Exception:
+                            pass
                     continue
 
-                color_map = {
-                    "system": "33",
-                    "control": "36",
-                    "screen": "35",
-                    "keyboard": "34",
-                    "session": "32",
-                    "error": "31",
-                }
-                prefix = ev.split("/", 1)[0] if "/" in ev else "misc"
-                log_color = color_map.get(prefix, "0")
-                print(f"\r\033[K\033[{log_color}m[srv] {ev} :: {json.dumps(payload, ensure_ascii=False)}\033[0m")
-                print("\033[96mneko> \033[0m", end="", flush=True)
+                # Log server events to file instead of CLI
+                logger.info("Server event: %s :: %s", ev, json.dumps(payload, ensure_ascii=False))
 
                 # Event-specific handlers
                 if ev == "system/init":
@@ -857,20 +981,31 @@ async def main() -> None:
     args = ap.parse_args()
 
     ws_url = args.ws
+    base_url = None
+    token = None
+    
     if not ws_url:
         if not (args.neko_url and args.username and args.password):
             ap.error("must provide --ws OR all of --neko-url, --username, --password")
         try:
             logger.info("Performing REST login to get WebSocket token...")
-            ws_url = ws_from_rest_login(args.neko_url, args.username, args.password)
+            ws_url, base_url, token = ws_from_rest_login(args.neko_url, args.username, args.password)
         except Exception as e:
             logger.critical("REST login failed: %s", e)
             sys.exit(1)
+    else:
+        # If using direct WS URL, try to extract base URL and token for REST API calls
+        if args.neko_url:
+            base_url = args.neko_url.rstrip("/")
+        # Try to extract token from WS URL
+        if "token=" in ws_url:
+            token = ws_url.split("token=")[1].split("&")[0]
 
     w, h = parse_size(args.size)
     cli = ManualCLI(
         ws=ws_url, width=w, height=h, normalized=args.norm,
-        auto_host=not args.no_auto_host, request_media=not args.no_media
+        auto_host=not args.no_auto_host, request_media=not args.no_media,
+        base_url=base_url, token=token
     )
     await cli.start()
 

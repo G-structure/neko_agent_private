@@ -83,7 +83,7 @@ AUDIO_DEFAULT        = bool(int(os.environ.get("NEKO_AUDIO", "1")))
 FRAME_SAVE_PATH      = os.environ.get("FRAME_SAVE_PATH", None)
 CLICK_SAVE_PATH      = os.environ.get("CLICK_SAVE_PATH", None)
 OFFLOAD_FOLDER       = os.environ.get("OFFLOAD_FOLDER", "./offload")
-REFINEMENT_STEPS     = int(os.environ.get("REFINEMENT_STEPS", "1"))
+REFINEMENT_STEPS     = int(os.environ.get("REFINEMENT_STEPS", "3"))
 NEKO_LOGFILE         = os.environ.get("NEKO_LOGFILE", None)
 NEKO_LOGLEVEL        = os.environ.get("NEKO_LOGLEVEL", "INFO")
 

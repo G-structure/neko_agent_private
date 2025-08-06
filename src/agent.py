@@ -520,6 +520,7 @@ class WebRTCFrameSource(FrameSource):
                     frames_received.inc()
                 except Exception as e:
                     logger.warning("Frame process failed (continuing): %s", e)
+                    continue
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -662,10 +663,18 @@ class NekoAgent:
                 await self.signaler.send({"event": "control/request"})
                 await self.signaler.send({"event": "session/watch", "payload": {"id": "main"}})
 
-                # Spin signaling setup (decides lite vs WebRTC)
-                await self._setup_media()
+                # Wait for offer/provide message before starting consumers and main loop
+                control_q = self.signaler.broker.topic_queue("control")
+                offer_msg = None
+                while not offer_msg:
+                    msg = await control_q.get()
+                    if msg.get("event") in ("signal/offer", "signal/provide"):
+                        offer_msg = msg
 
-                # Per-connection consumers + main loop
+                # Setup media with the offer message
+                await self._setup_media(offer_msg)
+
+                # Now start consumers and main loop
                 async with asyncio.TaskGroup() as tg:
                     self._tg = tg
                     tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
@@ -686,34 +695,53 @@ class NekoAgent:
                     await asyncio.sleep(0.5)
 
     # --- Media / Signaling
-    async def _setup_media(self) -> None:
-        control_q = self.signaler.broker.topic_queue("control")
+    async def _setup_media(self, offer_msg: Optional[Dict[str, Any]] = None) -> None:
+        if offer_msg is None:
+            control_q = self.signaler.broker.topic_queue("control")
 
-        # ---- Regression fix: buffer any ICE candidates that might arrive early
-        early_ice_payloads: List[Dict[str, Any]] = []
-        ice_q = self.signaler.broker.topic_queue("ice")
-        buffer_running = True
+            # ---- Regression fix: buffer any ICE candidates that might arrive early
+            early_ice_payloads: List[Dict[str, Any]] = []
+            ice_q = self.signaler.broker.topic_queue("ice")
+            buffer_running = True
 
-        async def _buffer_ice():
-            # Collect ICE messages until we stop buffering after SRD
-            while buffer_running:
-                try:
-                    msg = await ice_q.get()
-                    if msg.get("event") == "signal/candidate":
-                        early_ice_payloads.append(msg.get("payload") or {})
-                except asyncio.CancelledError:
-                    break
-                except Exception:
-                    break
+            async def _buffer_ice():
+                # Collect ICE messages until we stop buffering after SRD
+                while buffer_running:
+                    try:
+                        msg = await ice_q.get()
+                        if msg.get("event") == "signal/candidate":
+                            early_ice_payloads.append(msg.get("payload") or {})
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        break
 
-        buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
+            buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
 
-        # Wait for offer/provide
-        offer_msg = None
-        while not offer_msg:
-            msg = await control_q.get()
-            if msg.get("event") in ("signal/offer","signal/provide"):
-                offer_msg = msg
+            # Wait for offer/provide
+            offer_msg = None
+            while not offer_msg:
+                msg = await control_q.get()
+                if msg.get("event") in ("signal/offer", "signal/provide"):
+                    offer_msg = msg
+        else:
+            # If offer_msg provided, still need to buffer ICE candidates
+            early_ice_payloads: List[Dict[str, Any]] = []
+            ice_q = self.signaler.broker.topic_queue("ice")
+            buffer_running = True
+
+            async def _buffer_ice():
+                while buffer_running:
+                    try:
+                        msg = await ice_q.get()
+                        if msg.get("event") == "signal/candidate":
+                            early_ice_payloads.append(msg.get("payload") or {})
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        break
+
+            buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
 
         payload = offer_msg.get("payload", offer_msg)
 
@@ -957,6 +985,20 @@ class NekoAgent:
             await asyncio.sleep(0.01)
         logger.info("Run complete: steps=%d", step)
 
+    async def _log_inference_progress(self, start_time: float, step: int) -> None:
+        """Log inference progress every 2 seconds with elapsed time."""
+        try:
+            await asyncio.sleep(2.0)  # First progress log after 2 seconds
+            while True:
+                elapsed = time.time() - start_time
+                current_time = time.strftime("%H:%M:%S", time.localtime())
+                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs", 
+                          step, current_time, elapsed)
+                await asyncio.sleep(2.0)  # Log progress every 2 seconds
+        except asyncio.CancelledError:
+            # Task was cancelled when inference completed
+            pass
+
     def _crop_image(self, image: Image.Image, click_xy: Tuple[float,float], crop_factor: float=0.5) -> Tuple[Image.Image, Tuple[int,int,int,int]]:
         width, height = image.size
         cw, ch = int(width*crop_factor), int(height*crop_factor)
@@ -990,15 +1032,41 @@ class NekoAgent:
             text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             inputs = self.processor(text=[text], images=[current_img], videos=None, padding=True, return_tensors="pt").to(self.model.device)
 
+            # Enhanced inference logging with detailed timing
+            inference_start_time = time.time()
+            start_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_start_time))
+            logger.info("🧠 Model inference STARTING (step=%d) at %s", step, start_timestamp)
+            
             future = self.loop.run_in_executor(None, lambda: self.model.generate(**inputs, max_new_tokens=128))
+            
+            # Create progress logging task
+            progress_task = asyncio.create_task(self._log_inference_progress(inference_start_time, step))
+            
             try:
                 with inference_latency.time():
                     gen = await asyncio.wait_for(future, timeout=30.0)
+                
+                # Log successful completion
+                inference_end_time = time.time()
+                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
+                duration = inference_end_time - inference_start_time
+                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs", 
+                          step, end_timestamp, duration)
+                
             except asyncio.TimeoutError:
                 future.cancel()
-                logger.error("Inference timeout (step=%d)", step)
+                inference_end_time = time.time()
+                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
+                duration = inference_end_time - inference_start_time
+                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs", 
+                           step, end_timestamp, duration)
                 parse_errors.inc()
                 return None
+            finally:
+                # Always cancel the progress logging task
+                progress_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await progress_task
 
             out_ids = [o[len(i):] for o,i in zip(gen, inputs.input_ids)]
             raw_output = self.processor.batch_decode(out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()

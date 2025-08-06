@@ -1,3 +1,4 @@
+# flake.nix
 {
   description = "A development environment for the Neko Agent project";
 
@@ -7,14 +8,12 @@
 
   outputs = { self, nixpkgs }:
     let
-      # Targeted systems for cross-platform support
       supportedSystems = [ "x86_64-linux" "aarch64-darwin" ];
-
-      # Generate a devShell for each system
-      forAllSystems = nixpkgs.lib.genAttrs supportedSystems (system:
+      devShellsBySystem = nixpkgs.lib.genAttrs supportedSystems (system:
         let
           pkgs = import nixpkgs {
             inherit system;
+            config.allowUnfree = true;
             overlays = [
               (import ./overlays/pylibsrtp.nix)
               (import ./overlays/aioice.nix)
@@ -47,17 +46,15 @@
                 prometheus-client
                 av
               ]))
+
+              # Node.js runtime and Claude Code CLI
+              pkgs.nodejs_20
+              pkgs.claude-code
             ];
 
-            # Load secret env vars at runtime from an untracked .env
             shellHook = ''
               if [ -f .env ]; then
-                # export all variables defined below
-                set -a
-                # source the file from the project directory
-                source .env
-                # stop auto-export
-                set +a
+                set -a; source .env; set +a
               fi
             '';
           };
@@ -65,6 +62,6 @@
       );
     in
     {
-      devShells = forAllSystems;
+      devShells = devShellsBySystem;
     };
 }

@@ -136,7 +136,7 @@ To add new Python packages to the project:
 
 2. **For packages NOT in nixpkgs**: You'll need to create a custom overlay in the `overlays/` directory, similar to how we've already created overlays for:
    - `aioice` (`overlays/aioice.nix`)
-   - `aiortc` (`overlays/aiortc.nix`) 
+   - `aiortc` (`overlays/aiortc.nix`)
    - `pylibsrtp` (`overlays/pylibsrtp.nix`)
 
 ### Creating Custom Overlays
@@ -157,6 +157,109 @@ After modifying `flake.nix` or adding overlays:
 - **Isolated**: No conflicts with system Python packages
 - **Declarative**: All dependencies explicitly defined
 - **Cacheable**: Nix can cache and reuse built packages
+
+## Python Development Standards
+
+**MANDATORY: All Python code in this project MUST follow these standards.**
+
+### Documentation Requirements
+
+**YOU MUST:**
+
+1. **Write docstrings for ALL modules, classes, functions, and methods** (PEP 257)
+   - Place docstrings as the first statement after the definition
+   - Use triple double quotes: `"""`
+   - One-line docstrings: Keep opening and closing quotes on same line
+   - Multi-line docstrings: Closing quotes on separate line
+
+2. **Use reStructuredText format in all docstrings** (PEP 287)
+   - Use proper rST syntax for headings, lists, and cross-references
+   - Enable Sphinx documentation generation
+   - Include parameter types and return values
+
+3. **Follow PEP 8 docstring formatting rules**
+   - Wrap docstrings at 72 characters maximum
+   - Place closing triple quotes on their own line for multi-line docstrings
+   - Use imperative mood: "Return the result" not "Returns the result"
+
+4. **Include interactive examples in docstrings using doctest**
+   - Embed executable code examples in docstrings
+   - Verify examples run correctly with `python -m doctest`
+
+**EXAMPLE:**
+```python
+def calculate_area(radius: float) -> float:
+    """Calculate the area of a circle.
+
+    This function computes the area using the formula π × r².
+
+    :param radius: The radius of the circle in units
+    :type radius: float
+    :returns: The area of the circle
+    :rtype: float
+    :raises ValueError: If radius is negative
+
+    .. note::
+       This function assumes a perfect circle.
+
+    Example:
+        >>> calculate_area(5.0)
+        78.53981633974483
+        >>> calculate_area(0)
+        0.0
+    """
+```
+
+### Package Configuration Requirements
+
+**YOU MUST configure `pyproject.toml` according to these PEPs:**
+
+1. **[build-system] table** (PEP 518)
+   ```toml
+   [build-system]
+   requires = ["setuptools>=61.0", "wheel"]
+   build-backend = "setuptools.build_meta"
+   ```
+
+2. **[project] table with ALL required metadata** (PEP 621)
+   ```toml
+   [project]
+   name = "your-package-name"
+   version = "0.1.0"
+   description = "Brief package description"
+   authors = [{name = "Your Name", email = "you@example.com"}]
+   dependencies = [
+       "requests>=2.28.0",
+       "click>=8.0.0",
+   ]
+   ```
+
+3. **Proper license declaration** (PEP 639)
+   ```toml
+   [project]
+   license = {text = "MIT"}
+   # OR for SPDX expressions:
+   # license = {text = "MIT OR Apache-2.0"}
+   ```
+
+4. **Version specifications following PEP 440**
+   - Use semantic versioning: `MAJOR.MINOR.PATCH`
+   - Specify dependency versions: `"package>=1.0.0,<2.0.0"`
+
+5. **Dependency specifications following PEP 508**
+   ```toml
+   dependencies = [
+       "requests>=2.28.0",
+       "click>=8.0.0; python_version>='3.8'",
+       "typing-extensions>=4.0.0; python_version<'3.10'",
+   ]
+   ```
+
+6. **Support editable installs** (PEP 660)
+   - Ensure `pip install -e .` works correctly
+   - Test editable installs in development
+
+
 
 ## Important Notes
 
@@ -246,5 +349,3 @@ tmp/              # Output directory
 ├── frame.png     # Latest frame capture
 └── actions/      # Saved action sequences
 ```
-
-The agent is designed to be autonomous - simply provide a clear task description and it will attempt to complete it using the remote browser interface.

@@ -42,6 +42,8 @@ import tempfile
 import asyncio
 import logging
 import contextlib
+import multiprocessing
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 # --- third-party
@@ -607,6 +609,175 @@ class LiteFrameSource(FrameSource):
             return self.image.copy() if self.image else None
 
 # ----------------------
+# Robust Heartbeat Manager
+# ----------------------
+class HeartbeatManager:
+    """GIL-resilient heartbeat manager using separate process."""
+    
+    def __init__(self, ws_url: str, interval: float = 5.0):
+        self.ws_url = ws_url
+        self.interval = interval
+        self._process: Optional[multiprocessing.Process] = None
+        self._stop_event = multiprocessing.Event()
+        self._last_pong = multiprocessing.Value('d', time.time())
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_stop = threading.Event()
+        
+    def start(self):
+        """Start heartbeat process and watchdog thread."""
+        if self._process and self._process.is_alive():
+            return
+            
+        self._stop_event.clear()
+        self._watchdog_stop.clear()
+        
+        # Start heartbeat process
+        self._process = multiprocessing.Process(
+            target=self._heartbeat_worker,
+            args=(self.ws_url, self.interval, self._stop_event, self._last_pong)
+        )
+        self._process.start()
+        
+        # Start watchdog thread
+        self._watchdog_thread = threading.Thread(target=self._watchdog_worker, daemon=True)
+        self._watchdog_thread.start()
+        
+        logger.info("Heartbeat manager started (PID: %d)", self._process.pid)
+        
+    def stop(self):
+        """Stop heartbeat process and watchdog thread."""
+        self._stop_event.set()
+        self._watchdog_stop.set()
+        
+        if self._process and self._process.is_alive():
+            self._process.join(timeout=5)
+            if self._process.is_alive():
+                logger.warning("Force terminating heartbeat process")
+                self._process.terminate()
+                self._process.join(timeout=2)
+                
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=2)
+            
+        logger.info("Heartbeat manager stopped")
+        
+    def update_pong(self):
+        """Update last pong timestamp (called when heartbeat response received)."""
+        try:
+            with self._last_pong.get_lock():
+                self._last_pong.value = time.time()
+        except Exception as e:
+            logger.debug("Failed to update pong timestamp: %s", e)
+            
+    def _watchdog_worker(self):
+        """Monitor heartbeat health from main process."""
+        timeout_threshold = self.interval * 3  # 15s for 5s interval
+        
+        while not self._watchdog_stop.wait(timeout=2):
+            try:
+                with self._last_pong.get_lock():
+                    last_pong = self._last_pong.value
+                    
+                time_since_pong = time.time() - last_pong
+                
+                if time_since_pong > timeout_threshold:
+                    logger.error("⚠️ Heartbeat watchdog: No pong for %.1fs (threshold: %.1fs) - main thread may be blocked!", 
+                               time_since_pong, timeout_threshold)
+                elif time_since_pong > self.interval * 2:
+                    logger.warning("Heartbeat watchdog: Slow pong response (%.1fs ago)", time_since_pong)
+                    
+            except Exception as e:
+                logger.debug("Watchdog error: %s", e)
+                
+    @staticmethod
+    def _heartbeat_worker(ws_url: str, interval: float, stop_event, last_pong_value):
+        """Run heartbeat in separate process to avoid GIL blocking."""
+        import asyncio
+        import websockets
+        import json
+        import logging
+        import time
+        
+        # Configure logging for subprocess
+        logging.basicConfig(
+            level=logging.INFO,
+            format='[%(asctime)s] heartbeat-proc %(levelname)-7s - %(message)s',
+            datefmt='%H:%M:%S'
+        )
+        logger = logging.getLogger("heartbeat")
+        
+        async def heartbeat_loop():
+            ws = None
+            backoff = 1
+            
+            while not stop_event.is_set():
+                try:
+                    if not ws or ws.closed:
+                        logger.info("Connecting to %s", ws_url)
+                        ws = await websockets.connect(
+                            ws_url,
+                            ping_interval=None,  # We'll handle our own heartbeats
+                            ping_timeout=None,
+                            max_queue=64
+                        )
+                        backoff = 1
+                        
+                        # Update pong timestamp on successful connection
+                        with last_pong_value.get_lock():
+                            last_pong_value.value = time.time()
+                    
+                    # Send heartbeat
+                    await ws.send(json.dumps({"event": "client/heartbeat"}))
+                    logger.debug("Sent heartbeat")
+                    
+                    # Try to receive any pending messages (including heartbeat responses)
+                    try:
+                        while True:
+                            msg = await asyncio.wait_for(ws.recv(), timeout=0.1)
+                            try:
+                                data = json.loads(msg)
+                                if data.get("event") == "system/heartbeat":
+                                    # Update pong timestamp
+                                    with last_pong_value.get_lock():
+                                        last_pong_value.value = time.time()
+                                    logger.debug("Received heartbeat pong")
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+                    except asyncio.TimeoutError:
+                        pass  # No messages to receive, continue
+                    
+                    # Wait for next heartbeat
+                    for _ in range(int(interval * 10)):
+                        if stop_event.is_set():
+                            break
+                        await asyncio.sleep(0.1)
+                        
+                except websockets.ConnectionClosed as e:
+                    logger.warning("WebSocket closed: %s - reconnecting in %ds", e, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
+                    ws = None
+                except Exception as e:
+                    logger.error("Heartbeat error: %s - retrying in %ds", e, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30)
+                    ws = None
+                    
+            if ws:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                    
+            logger.info("Heartbeat process stopped")
+            
+        # Run the heartbeat loop
+        try:
+            asyncio.run(heartbeat_loop())
+        except Exception as e:
+            logger.error("Heartbeat worker failed: %s", e)
+
+# ----------------------
 # Agent
 # ----------------------
 class NekoAgent:
@@ -642,6 +813,7 @@ class NekoAgent:
         # server/session awareness
         self.session_id: Optional[str] = None
         self.screen_size: Tuple[int,int] = (1280, 720)
+        self._heartbeat_manager: Optional[HeartbeatManager] = None
 
         self.sys_prompt = _NAV_SYSTEM.format(
             _APP=self.nav_mode,
@@ -649,9 +821,10 @@ class NekoAgent:
         )
         start_http_server(metrics_port)
 
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        
+
         def signal_handler(signum, frame=None):
             sig_name = signal.Signals(signum).name
             logger.info("🛑 Received %s signal - initiating clean shutdown...", sig_name)
@@ -659,7 +832,7 @@ class NekoAgent:
             # Cancel inference if it's running
             if hasattr(self, '_current_inference_task') and self._current_inference_task:
                 self._current_inference_task.cancel()
-        
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, signal_handler, sig)
 
@@ -667,6 +840,11 @@ class NekoAgent:
             reconnects.inc()
             try:
                 await self.signaler.connect_with_backoff()
+
+                # Start robust heartbeat manager immediately after connection
+                if not self._heartbeat_manager:
+                    self._heartbeat_manager = HeartbeatManager(self.signaler.url, interval=4.0)  # 4s < 10s server timeout
+                self._heartbeat_manager.start()
 
                 # Request media and host on connect
                 await self.signaler.send({"event": "signal/request", "payload": {"video": {}, "audio": {} if self.audio else {}}})
@@ -806,9 +984,117 @@ class NekoAgent:
         def _on_ics():
             logger.info("iceConnectionState -> %s", pc.iceConnectionState)
 
+            # Also start keepalive on ICE connected as backup approach
+            if (pc.iceConnectionState == "connected" and
+                pc.connectionState in ("connecting", "connected") and
+                not hasattr(self, '_rtcp_task')):
+                logger.info("ICE connection established - starting RTCP keepalive (backup trigger)")
+
+                async def rtcp_keepalive_ice():
+                    """Send periodic RTCP packets to prevent ICE timeout (ICE-triggered)"""
+                    logger.info("RTCP keepalive task starting (ICE trigger)")
+                    keepalive_count = 0
+
+                    # Run keepalive while ICE remains connected
+                    while (self.pc and
+                           self.pc.iceConnectionState == "connected" and
+                           self.pc.connectionState in ("connecting", "connected")):
+                        try:
+                            # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
+                            stats = await asyncio.wait_for(self.pc.getStats(), timeout=1.0)
+                            keepalive_count += 1
+                            logger.info("RTCP keepalive (ICE) #%d sent (got %d stats)",
+                                      keepalive_count, len(stats) if stats else 0)
+                        except asyncio.TimeoutError:
+                            logger.warning("RTCP keepalive (ICE) #%d timed out - getStats() blocked", keepalive_count + 1)
+                            # Still increment count and continue - server expects regular timing
+                            keepalive_count += 1
+                        except Exception as e:
+                            logger.warning("RTCP keepalive (ICE) failed: %s", e)
+                            break
+
+                        # Send every 1.5 seconds (must be < 2s server keepalive interval)
+                        await asyncio.sleep(1.5)
+
+                    logger.info("RTCP keepalive (ICE) task ended after %d packets (ice: %s, conn: %s)",
+                               keepalive_count,
+                               self.pc.iceConnectionState if self.pc else "None",
+                               self.pc.connectionState if self.pc else "None")
+
+                # Create and store the task
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._rtcp_task = loop.create_task(rtcp_keepalive_ice())
+                    logger.info("RTCP keepalive task created (ICE trigger)")
+                except RuntimeError:
+                    self._rtcp_task = asyncio.create_task(rtcp_keepalive_ice())
+                    logger.info("RTCP keepalive task created (ICE trigger, fallback)")
+
+            # Clean up keepalive task if ICE is no longer connected
+            elif (pc.iceConnectionState in ("disconnected", "failed", "closed") and
+                  hasattr(self, '_rtcp_task')):
+                logger.info("Stopping RTCP keepalive due to ICE state: %s", pc.iceConnectionState)
+                self._rtcp_task.cancel()
+                try:
+                    delattr(self, '_rtcp_task')
+                except AttributeError:
+                    pass
+
         @pc.on("connectionstatechange")
         def _on_cs():
             logger.info("connectionState -> %s", pc.connectionState)
+
+            # Start RTCP keepalive when connected
+            if pc.connectionState == "connected" and not hasattr(self, '_rtcp_task'):
+                logger.info("WebRTC connection established - starting RTCP keepalive")
+
+                async def rtcp_keepalive():
+                    """Send periodic RTCP packets to prevent ICE timeout"""
+                    logger.info("RTCP keepalive task starting (connection established)")
+                    keepalive_count = 0
+
+                    # Run keepalive while connection remains connected
+                    while self.pc and self.pc.connectionState == "connected":
+                        try:
+                            # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
+                            stats = await asyncio.wait_for(self.pc.getStats(), timeout=1.0)
+                            keepalive_count += 1
+                            logger.info("RTCP keepalive #%d sent (got %d stats)",
+                                      keepalive_count, len(stats) if stats else 0)
+                        except asyncio.TimeoutError:
+                            logger.warning("RTCP keepalive #%d timed out - getStats() blocked", keepalive_count + 1)
+                            # Still increment count and continue - server expects regular timing
+                            keepalive_count += 1
+                        except Exception as e:
+                            logger.warning("RTCP keepalive failed: %s", e)
+                            break
+
+                        # Send every 1.5 seconds (must be < 2s server keepalive interval)
+                        await asyncio.sleep(1.5)
+
+                    logger.info("RTCP keepalive task ended after %d packets (connection state: %s)",
+                               keepalive_count, self.pc.connectionState if self.pc else "None")
+
+                # Create and store the task - schedule it on the event loop
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._rtcp_task = loop.create_task(rtcp_keepalive())
+                    logger.info("RTCP keepalive task created and scheduled")
+                except RuntimeError:
+                    # Fallback if no loop running (shouldn't happen in this context)
+                    self._rtcp_task = asyncio.create_task(rtcp_keepalive())
+                    logger.info("RTCP keepalive task created (fallback)")
+
+            # Clean up keepalive task if connection is no longer connected
+            elif pc.connectionState in ("disconnected", "failed", "closed"):
+                if hasattr(self, '_rtcp_task'):
+                    logger.info("Stopping RTCP keepalive due to connection state: %s", pc.connectionState)
+                    self._rtcp_task.cancel()
+                    # Remove the attribute immediately to allow recreation
+                    try:
+                        delattr(self, '_rtcp_task')
+                    except AttributeError:
+                        pass
 
         @pc.on("icecandidate")
         async def _on_ic(cand):
@@ -905,8 +1191,11 @@ class NekoAgent:
                 ev = msg.get("event","")
                 payload = msg.get("payload", {})
 
-                # Heartbeat reply
+                # Heartbeat reply - notify the heartbeat manager
                 if ev == "system/heartbeat":
+                    if self._heartbeat_manager:
+                        self._heartbeat_manager.update_pong()
+                    # Still send reply through main connection for compatibility
                     await self.signaler.send({"event": "client/heartbeat"})
                     continue
 
@@ -1016,7 +1305,7 @@ class NekoAgent:
             while True:
                 elapsed = time.time() - start_time
                 current_time = time.strftime("%H:%M:%S", time.localtime())
-                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs", 
+                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs",
                           step, current_time, elapsed)
                 await asyncio.sleep(2.0)  # Log progress every 2 seconds
         except asyncio.CancelledError:
@@ -1060,32 +1349,32 @@ class NekoAgent:
             inference_start_time = time.time()
             start_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_start_time))
             logger.info("🧠 Model inference STARTING (step=%d) at %s", step, start_timestamp)
-            
+
             future = self.loop.run_in_executor(None, lambda: self.model.generate(**inputs, max_new_tokens=128))
-            
+
             # Store reference for signal handler cancellation
             self._current_inference_task = future
-            
+
             # Create progress logging task
             progress_task = asyncio.create_task(self._log_inference_progress(inference_start_time, step))
-            
+
             try:
                 with inference_latency.time():
-                    gen = await asyncio.wait_for(future, timeout=30.0)
-                
+                    gen = await asyncio.wait_for(future, timeout=120.0)
+
                 # Log successful completion
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs", 
+                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs",
                           step, end_timestamp, duration)
-                
+
             except asyncio.TimeoutError:
                 future.cancel()
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs", 
+                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs",
                            step, end_timestamp, duration)
                 parse_errors.inc()
                 return None
@@ -1094,7 +1383,7 @@ class NekoAgent:
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs", 
+                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs",
                           step, end_timestamp, duration)
                 return None
             finally:
@@ -1286,26 +1575,6 @@ class NekoAgent:
         logger.info("RTC: track=%s id=%s", track.kind, getattr(track, "id", "unknown"))
         if track.kind == "video" and isinstance(self.frame_source, WebRTCFrameSource):
             await self.frame_source.start(track)
-            
-            # Start RTCP keepalive for video track to prevent ICE timeout
-            if self.pc:
-                async def rtcp_keepalive():
-                    """Send periodic RTCP packets to prevent ICE timeout"""
-                    logger.info("Starting RTCP keepalive task")
-                    while self.pc and self.pc.connectionState in ("connected", "connecting"):
-                        try:
-                            # Get stats forces RTCP SR/RR packets to be sent
-                            stats = await self.pc.getStats()
-                            logger.debug("RTCP keepalive sent (got %d stats)", len(stats) if stats else 0)
-                        except Exception as e:
-                            logger.debug("RTCP keepalive failed: %s", e)
-                            break
-                        await asyncio.sleep(1.5)  # Every 1.5 seconds (must be < 2s server interval)
-                    logger.info("RTCP keepalive task ended")
-                
-                # Store task reference so we can clean it up
-                if not hasattr(self, '_rtcp_task'):
-                    self._rtcp_task = asyncio.create_task(rtcp_keepalive())
 
     def _parse_remote_candidate(self, payload: Dict[str, Any]) -> Optional[RTCIceCandidate]:
         cand_str = (payload or {}).get("candidate")
@@ -1330,11 +1599,17 @@ class NekoAgent:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
 
+            # Stop robust heartbeat manager
+            if self._heartbeat_manager:
+                self._heartbeat_manager.stop()
+                self._heartbeat_manager = None
+
             # Cancel RTCP keepalive task
             if hasattr(self, '_rtcp_task'):
                 self._rtcp_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._rtcp_task
+                delattr(self, '_rtcp_task')  # Clean up the attribute
 
             # Best-effort unhost
             try:

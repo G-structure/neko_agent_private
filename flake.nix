@@ -30,6 +30,9 @@
               pkgs.libvpx
               pkgs.just
 
+              # Go for WebSocket client
+              pkgs.go
+
               # Python SRTP/ICE/RTCP libraries
               pkgs.python3Packages.pylibsrtp
               pkgs.python3Packages.aioice
@@ -55,6 +58,13 @@
             shellHook = ''
               if [ -f .env ]; then
                 set -a; source .env; set +a
+              fi
+              
+              # Build Go WebSocket client if it doesn't exist or is outdated
+              if [ ! -f ./ws_client ] || [ ws_client.go -nt ./ws_client ]; then
+                echo "Building Go WebSocket client..."
+                go build -o ws_client ws_client.go
+                echo "Go WebSocket client built successfully"
               fi
             '';
           };

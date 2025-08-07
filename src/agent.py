@@ -44,6 +44,7 @@ import logging
 import contextlib
 import multiprocessing
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 # --- third-party
@@ -397,7 +398,14 @@ class Broker:
 class Signaler:
     def __init__(self, url: str, **wsopts):
         self.url = url
-        self.wsopts = dict(ping_interval=10, ping_timeout=20, max_queue=256, **wsopts)
+        # Configure WebSocket with longer timeouts to handle model inference delays
+        self.wsopts = dict(
+            ping_interval=30,      # Send pings every 30s (less frequent than server's 10s heartbeat)
+            ping_timeout=60,       # Wait up to 60s for pong response
+            max_queue=1024,        # Larger queue to handle burst messages
+            max_size=10_000_000,   # 10MB max message size
+            **wsopts
+        )
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self._tasks: Set[asyncio.Task] = set()
         self._sendq: asyncio.Queue = asyncio.Queue(maxsize=256)
@@ -532,6 +540,9 @@ class WebRTCFrameSource(FrameSource):
 
     async def get(self) -> Optional[Image.Image]:
         async with self.lock:
+            # Return None if connection is closed to prevent broken state
+            if hasattr(self, 'signaler') and hasattr(self.signaler, '_closed') and self.signaler._closed.is_set():
+                return None
             return self.image.copy() if self.image else None
 
 class LiteFrameSource(FrameSource):
@@ -608,6 +619,9 @@ class LiteFrameSource(FrameSource):
 
     async def get(self) -> Optional[Image.Image]:
         async with self._lock:
+            # Return None if connection is closed to prevent broken state
+            if self.signaler._closed.is_set():
+                return None
             return self.image.copy() if self.image else None
 
 
@@ -841,8 +855,8 @@ class NekoAgent:
                             logger.warning("RTCP keepalive (ICE) failed: %s", e)
                             break
 
-                        # Send every 1.5 seconds (must be < 2s server keepalive interval)
-                        await asyncio.sleep(1.5)
+                        # Send every 5 seconds (reduced frequency to minimize interference)
+                        await asyncio.sleep(5.0)
 
                     logger.info("RTCP keepalive (ICE) task ended after %d packets (ice: %s, conn: %s)",
                                keepalive_count,
@@ -897,8 +911,8 @@ class NekoAgent:
                             logger.warning("RTCP keepalive failed: %s", e)
                             break
 
-                        # Send every 1.5 seconds (must be < 2s server keepalive interval)
-                        await asyncio.sleep(1.5)
+                        # Send every 5 seconds (reduced frequency to minimize interference)
+                        await asyncio.sleep(5.0)
 
                     logger.info("RTCP keepalive task ended after %d packets (connection state: %s)",
                                keepalive_count, self.pc.connectionState if self.pc else "None")
@@ -982,8 +996,9 @@ class NekoAgent:
             while not self.shutdown.is_set():
                 msg = await q.get()
                 if msg.get("event") == "signal/close":
-                    logger.info("Remote close received; shutting down.")
-                    self.shutdown.set()
+                    logger.info("Remote close received; triggering reconnection.")
+                    # Don't set shutdown - let the connection restart
+                    return
         except asyncio.CancelledError:
             pass
 
@@ -1019,9 +1034,14 @@ class NekoAgent:
                 ev = msg.get("event","")
                 payload = msg.get("payload", {})
 
-                # Heartbeat reply - respond immediately with high priority
+                # Heartbeat - respond via normal queue to maintain connection
                 if ev == "system/heartbeat":
-                    asyncio.create_task(self._respond_heartbeat_direct())
+                    # Use normal send queue to avoid WebSocket write conflicts
+                    try:
+                        await self.signaler.send({"event": "client/heartbeat"})
+                        logger.debug("Heartbeat response queued")
+                    except Exception as e:
+                        logger.warning("Failed to queue heartbeat response: %s", e)
                     continue
 
                 # Initial session metadata
@@ -1093,27 +1113,8 @@ class NekoAgent:
         except asyncio.CancelledError:
             pass
 
-    async def _respond_heartbeat_direct(self) -> None:
-        """Send heartbeat response immediately, bypassing send queue for high priority."""
-        try:
-            if self.signaler.ws and not self.signaler.ws.closed:
-                # Direct WebSocket send - skip the queue entirely
-                await asyncio.wait_for(
-                    self.signaler.ws.send(json.dumps({"event": "client/heartbeat"})),
-                    timeout=1.0  # Fail fast if blocked
-                )
-                logger.debug("Heartbeat sent immediately via direct WebSocket")
-        except Exception as e:
-            logger.warning("Direct heartbeat failed: %s", e)
-            # Fallback: try queue method as last resort
-            try:
-                await asyncio.wait_for(
-                    self.signaler.send({"event": "client/heartbeat"}),
-                    timeout=0.5
-                )
-                logger.debug("Heartbeat sent via fallback queue method")
-            except Exception as fallback_error:
-                logger.error("Heartbeat fallback also failed: %s", fallback_error)
+    # Removed _respond_heartbeat_direct() - server ignores client/heartbeat responses
+    # and direct WebSocket writes can conflict with the send queue causing connection issues
 
     # --- Main loop: observe -> decide -> act
     async def _main_loop(self) -> None:
@@ -1124,6 +1125,12 @@ class NekoAgent:
                 navigation_steps.inc()
                 if not self.frame_source:
                     await asyncio.sleep(0.01); continue
+                
+                # Check if connection is still alive before fetching frames
+                if self.signaler._closed.is_set():
+                    logger.warning("Connection closed, stopping navigation loop")
+                    break
+                    
                 img = await self.frame_source.get()
                 if img is None:
                     await asyncio.sleep(0.01); continue
@@ -1197,7 +1204,14 @@ class NekoAgent:
             start_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_start_time))
             logger.info("🧠 Model inference STARTING (step=%d) at %s", step, start_timestamp)
 
-            future = self.loop.run_in_executor(None, lambda: self.model.generate(**inputs, max_new_tokens=128))
+            # Use a dedicated thread pool for model inference to avoid blocking the event loop
+            if not hasattr(self, '_model_executor'):
+                self._model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-inference")
+            
+            future = self.loop.run_in_executor(
+                self._model_executor, 
+                lambda: self.model.generate(**inputs, max_new_tokens=128)
+            )
 
             # Store reference for signal handler cancellation
             self._current_inference_task = future
@@ -1446,6 +1460,10 @@ class NekoAgent:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
 
+            # Shutdown model executor thread pool
+            if hasattr(self, '_model_executor'):
+                self._model_executor.shutdown(wait=True, cancel_futures=True)
+                delattr(self, '_model_executor')
 
             # Cancel RTCP keepalive task
             if hasattr(self, '_rtcp_task'):

@@ -714,7 +714,32 @@ class ManualCLI:
             print("usage: kick <sessionId>")
             return
         session_id = args[0]
-        await self._safe_send({"event": "admin/kick", "payload": {"id": session_id}})
+        
+        if not self.base_url or not self.token:
+            print("\033[91mKick command requires REST API access (login with --neko-url credentials)\033[0m")
+            return
+        
+        try:
+            disconnect_url = f"{self.base_url}/api/sessions/{session_id}/disconnect"
+            headers = {"Authorization": f"Bearer {self.token}"}
+            
+            # Use asyncio.to_thread to make the blocking requests call non-blocking
+            response = await asyncio.to_thread(requests.post, disconnect_url, headers=headers, timeout=10.0)
+            response.raise_for_status()
+            
+            print(f"\033[92mSuccessfully disconnected session {session_id}\033[0m")
+            
+        except requests.HTTPError as e:
+            if e.response.status_code == 404:
+                print(f"\033[91mSession {session_id} not found\033[0m")
+            elif e.response.status_code == 403:
+                print(f"\033[91mPermission denied: Admin privileges required to kick users\033[0m")
+            else:
+                print(f"\033[91mHTTP error kicking session {session_id}: {e}\033[0m")
+        except requests.RequestException as e:
+            print(f"\033[91mFailed to kick session {session_id}: {e}\033[0m")
+        except Exception as e:
+            print(f"\033[91mError kicking session {session_id}: {e}\033[0m")
 
     async def _handle_sessions(self) -> None:
         if not self.base_url or not self.token:

@@ -325,6 +325,11 @@ def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[st
             parse_errors.inc()
             return None
 
+    # Handle case where model returns multiple actions (tuple/list)
+    if isinstance(act, (tuple, list)) and len(act) > 0:
+        logger.info("Model returned multiple actions, using first one: %r", act)
+        act = act[0]
+
     try:
         assert isinstance(act, dict)
         typ = act.get("action")

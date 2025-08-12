@@ -62,17 +62,8 @@
             '';
           };
 
-          gpu = pkgs.buildFHSEnv {
-            name = "gpu-dev-env";
-            targetPkgs = pkgs: (with pkgs; [
-              # System libraries and tools
-              glibc
-              glib
-              stdenv.cc.cc.lib
-              zlib
-              libglvnd
-              gdk-pixbuf
-              
+          gpu = pkgs.mkShell {
+            packages = with pkgs; [
               # Media and system tools
               ffmpeg
               pkgconf
@@ -84,9 +75,9 @@
               cudaPackages.cudnn
               cudaPackages.nccl
               linuxPackages.nvidia_x11
-              
+
               # Python with all ML/AI packages via Nix
-              (python313Full.withPackages (ps: with ps; [
+              (python3.withPackages (ps: with ps; [
                 # Core ML packages from ml-pkgs overlay
                 torch
                 torchvision
@@ -94,12 +85,17 @@
                 transformers
                 accelerate
                 pillow
-                
+
                 # Network and utility packages
                 websockets
                 prometheus-client
                 av
-                
+
+                # SRTP/ICE/RTCP libraries from overlays
+                pkgs.python3Packages.pylibsrtp
+                pkgs.python3Packages.aioice
+                pkgs.python3Packages.aiortc
+
                 # Additional useful packages
                 numpy
                 scipy
@@ -107,11 +103,6 @@
                 setuptools
                 wheel
               ]))
-              
-              # SRTP/ICE/RTCP libraries from overlays
-              python3Packages.pylibsrtp
-              python3Packages.aioice
-              python3Packages.aiortc
 
               # Node.js runtime and Claude Code CLI
               nodejs_20
@@ -121,13 +112,14 @@
               git
               curl
               wget
-            ]);
-            
-            multiPkgs = pkgs: (with pkgs; [ ]);
-            
-            runScript = pkgs.writeScript "gpu-shell" ''
-              #!/bin/bash
-              
+            ];
+
+            shellHook = ''
+              # Load .env if present
+              if [ -f .env ]; then
+                set -a; source .env; set +a
+              fi
+
               # Set CUDA environment variables
               export CUDA_HOME=${pkgs.cudaPackages.cudatoolkit}
               export CUDA_PATH=$CUDA_HOME
@@ -135,47 +127,27 @@
               export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${pkgs.cudaPackages.cudnn}/lib:${pkgs.linuxPackages.nvidia_x11}/lib:$LD_LIBRARY_PATH
               export NVIDIA_VISIBLE_DEVICES=all
               export NVIDIA_DRIVER_CAPABILITIES=compute,utility
-              
+
               # Handle potential driver version mismatch
               export __EGL_VENDOR_LIBRARY_DIRS=${pkgs.linuxPackages.nvidia_x11}/share/glvnd/egl_vendor.d
               export __GLX_VENDOR_LIBRARY_DIRS=${pkgs.linuxPackages.nvidia_x11}/share/glvnd/egl_vendor.d
-              
-              # Verify CUDA setup
-              echo "=== CUDA Environment Check ==="
-              if command -v nvidia-smi &> /dev/null; then
-                nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits 2>/dev/null || echo "nvidia-smi available but driver mismatch (expected with Nix)"
-              else
-                echo "Warning: nvidia-smi not found"
-              fi
-              
-              echo "CUDA_HOME: $CUDA_HOME"
-              echo "LD_LIBRARY_PATH: $LD_LIBRARY_PATH"
-              
-              # Test PyTorch CUDA availability
-              python3 -c "
-import torch
-print(f'PyTorch version: {torch.__version__}')
-print(f'CUDA available: {torch.cuda.is_available()}')
-if torch.cuda.is_available():
-    print(f'CUDA version: {torch.version.cuda}')
-    print(f'CUDA devices: {torch.cuda.device_count()}')
-    for i in range(torch.cuda.device_count()):
-        print(f'  Device {i}: {torch.cuda.get_device_name(i)}')
-else:
-    print('CUDA not available - this is normal with driver mismatches')
-print('All Python packages installed via Nix')
-" 2>/dev/null || echo "PyTorch test failed"
-              
-              # Load .env if present
-              if [ -f .env ]; then
-                set -a; source .env; set +a
-              fi
-              
-              echo "=== Pure Nix GPU Development Environment Ready ==="
-              echo "All packages managed by Nix (no pip/virtualenv)"
-              echo "To test: python -c 'import torch, websockets; print(\"All imports successful\")"
-              
-              exec bash
+
+              # Quick CUDA + PyTorch check (non-fatal)
+              python - <<'PY'
+import os
+try:
+    import torch
+    print(f"PyTorch: {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
+    if torch.cuda.is_available():
+        print(f"CUDA: {torch.version.cuda}, devices: {torch.cuda.device_count()}")
+except Exception as e:
+    print(f"PyTorch check skipped: {e}")
+try:
+    import websockets
+    print("websockets import OK")
+except Exception as e:
+    print(f"websockets import failed: {e}")
+PY
             '';
           };
 

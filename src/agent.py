@@ -721,9 +721,9 @@ class NekoAgent:
                         else:
                             tg.create_task(self._consume_video_lite_topic())
                         tg.create_task(self._main_loop())
-                except* asyncio.CancelledError:
+                except asyncio.CancelledError:
                     logger.info("🚫 Task group cancelled - cleaning up")
-                except* Exception as e:
+                except Exception as e:
                     logger.error("❌ Task group error: %s", e, exc_info=True)
 
             except Exception as e:
@@ -1164,8 +1164,9 @@ class NekoAgent:
             while True:
                 elapsed = time.time() - start_time
                 current_time = time.strftime("%H:%M:%S", time.localtime())
-                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs",
-                          step, current_time, elapsed)
+                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
+                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs | Device: %s",
+                          step, current_time, elapsed, device_status)
                 await asyncio.sleep(2.0)  # Log progress every 2 seconds
         except asyncio.CancelledError:
             # Task was cancelled when inference completed
@@ -1232,16 +1233,18 @@ class NekoAgent:
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs",
-                          step, end_timestamp, duration)
+                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
+                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs | Device: %s",
+                          step, end_timestamp, duration, device_status)
 
             except asyncio.TimeoutError:
                 future.cancel()
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs",
-                           step, end_timestamp, duration)
+                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
+                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs | Device: %s",
+                           step, end_timestamp, duration, device_status)
                 parse_errors.inc()
                 return None
             except asyncio.CancelledError:
@@ -1249,8 +1252,9 @@ class NekoAgent:
                 inference_end_time = time.time()
                 end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
                 duration = inference_end_time - inference_start_time
-                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs",
-                          step, end_timestamp, duration)
+                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
+                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs | Device: %s",
+                          step, end_timestamp, duration, device_status)
                 return None
             finally:
                 # Clear the task reference and cancel progress logging
@@ -1540,9 +1544,14 @@ async def main() -> None:
     # Determine device/dtype
     device = "cpu"
     dtype = torch.float32
+    
     if torch.cuda.is_available():
         device = "cuda"
         dtype = torch.bfloat16
+        # Log GPU information
+        gpu_name = torch.cuda.get_device_name(0)
+        gpu_memory = torch.cuda.get_device_properties(0).total_memory / 1e9
+        logger.info("CUDA GPU detected: %s (%.1fGB)", gpu_name, gpu_memory)
     elif torch.backends.mps.is_available():
         os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
         try:
@@ -1551,7 +1560,10 @@ async def main() -> None:
         except RuntimeError:
             dtype = torch.float32
         device = "mps"
+        logger.info("Apple Metal Performance Shaders (MPS) detected")
         os.makedirs(OFFLOAD_FOLDER, exist_ok=True)
+    else:
+        logger.warning("No GPU acceleration available - using CPU")
 
     model_kwargs: Dict[str, Any] = {"torch_dtype": dtype, "device_map": "auto"}
     if device == "mps":
@@ -1563,6 +1575,13 @@ async def main() -> None:
         size={"shortest_edge": SIZE_SHORTEST_EDGE, "longest_edge": SIZE_LONGEST_EDGE},
         trust_remote_code=True
     )
+    
+    logger.info("Model loaded successfully on device: %s (dtype: %s)", model.device, dtype)
+    
+    # Log GPU memory usage if CUDA is available
+    if device == "cuda":
+        allocated_memory = torch.cuda.memory_allocated(0) / 1e9
+        logger.info("GPU memory allocated: %.2fGB", allocated_memory)
 
     ws_url = args.ws
     if not ws_url or ws_url == DEFAULT_WS:

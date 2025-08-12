@@ -36,6 +36,18 @@ manual:
 #    cd "{{justfile_directory()}}"
 #    nix develop --command bash -c 'NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/manual.py'
 
+# Launch the agent via uv with .env
+uv-agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{justfile_directory()}}"
+    if [ -f .env ]; then
+      set -a
+      source .env
+      set +a
+    fi
+    uv run src/agent.py
+
 # Force kill the manual control script
 kill-manual:
     #!/usr/bin/env bash

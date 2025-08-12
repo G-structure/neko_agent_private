@@ -70,26 +70,25 @@
               libvpx
               just
 
-              # NVIDIA and CUDA support
-              cudaPackages.cudatoolkit
-              cudaPackages.cudnn
-              cudaPackages.nccl
-              linuxPackages.nvidia_x11
+              # NVIDIA and CUDA support (align with driver CUDA 12.8)
+              cudaPackages_12_8.cudatoolkit
+              cudaPackages_12_8.cudnn
+              cudaPackages_12_8.nccl
 
               # Python with all ML/AI packages via Nix
-              (python3.withPackages (ps: with ps; [
-                # Core ML packages from ml-pkgs overlay
-                torch
-                torchvision
-                torchaudio
-                transformers
-                accelerate
-                pillow
+              (python3.withPackages (ps: [
+                # PyTorch binary wheels with CUDA support
+                ps."torch-bin"
+                ps."torchvision-bin"
+                ps."torchaudio-bin"
+                ps.transformers
+                (ps.accelerate.override { torch = ps."torch-bin"; })
+                ps.pillow
 
                 # Network and utility packages
-                websockets
-                prometheus-client
-                av
+                ps.websockets
+                ps."prometheus-client"
+                ps.av
 
                 # SRTP/ICE/RTCP libraries from overlays
                 pkgs.python3Packages.pylibsrtp
@@ -97,11 +96,11 @@
                 pkgs.python3Packages.aiortc
 
                 # Additional useful packages
-                numpy
-                scipy
-                requests
-                setuptools
-                wheel
+                ps.numpy
+                ps.scipy
+                ps.requests
+                ps.setuptools
+                ps.wheel
               ]))
 
               # Node.js runtime and Claude Code CLI
@@ -121,16 +120,15 @@
               fi
 
               # Set CUDA environment variables
-              export CUDA_HOME=${pkgs.cudaPackages.cudatoolkit}
+              export CUDA_HOME=${pkgs.cudaPackages_12_8.cudatoolkit}
               export CUDA_PATH=$CUDA_HOME
               export PATH=$CUDA_HOME/bin:${pkgs.claude-code}/bin:${pkgs.nodejs_20}/bin:$PATH
-              export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${pkgs.cudaPackages.cudnn}/lib:${pkgs.linuxPackages.nvidia_x11}/lib:$LD_LIBRARY_PATH
+              # Only add CUDA + cuDNN libs; rely on host libcuda from system/driver
+              export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${pkgs.cudaPackages_12_8.cudnn}/lib:$LD_LIBRARY_PATH
               export NVIDIA_VISIBLE_DEVICES=all
               export NVIDIA_DRIVER_CAPABILITIES=compute,utility
-
-              # Handle potential driver version mismatch
-              export __EGL_VENDOR_LIBRARY_DIRS=${pkgs.linuxPackages.nvidia_x11}/share/glvnd/egl_vendor.d
-              export __GLX_VENDOR_LIBRARY_DIRS=${pkgs.linuxPackages.nvidia_x11}/share/glvnd/egl_vendor.d
+              export CUDA_MODULE_LOADING=LAZY
+              export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
               # Quick CUDA + PyTorch check (non-fatal)
               python - <<'PY'
@@ -138,8 +136,16 @@ import os
 try:
     import torch
     print(f"PyTorch: {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
+    print(f"CUDA build: {getattr(torch.version, 'cuda', None)}")
     if torch.cuda.is_available():
-        print(f"CUDA: {torch.version.cuda}, devices: {torch.cuda.device_count()}")
+        print(f"Devices: {torch.cuda.device_count()}")
+        print(f"cuDNN: {torch.backends.cudnn.version()}")
+        try:
+            print('Device 0:', torch.cuda.get_device_name(0))
+        except Exception as e:
+            print('Device name failed:', e)
+    else:
+        print('LD_LIBRARY_PATH:', os.environ.get('LD_LIBRARY_PATH', "")[:200])
 except Exception as e:
     print(f"PyTorch check skipped: {e}")
 try:

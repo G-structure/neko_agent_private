@@ -4,6 +4,10 @@
 shell:
     nix develop
 
+# Start the nix GPU development shell (Ubuntu/NVIDIA)
+gpu:
+    NIXPKGS_ALLOW_UNFREE=1 nix run --impure github:nix-community/nixGL#nixGLNvidia -- nix develop .#gpu
+
 # Launch the agent with a default task
 agent:
     NEKO_LOGFILE="/Users/luc/projects/neko_agent/tmp/neko1.log" python src/agent.py --task "search for pics of cats"

@@ -24,7 +24,7 @@
             ];
           };
 
-          # Common CUDA pin
+          # CUDA pin used in GPU shells/images
           cuda = pkgs.cudaPackages_12_8;
 
           # Helper: load .env if present
@@ -46,7 +46,7 @@
             export PYTORCH_CUDA_ALLOC_CONF=''${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
           '';
 
-          # Python env (binary CUDA wheels for portability).
+          # Portable Python env (CUDA wheels)
           pyEnvGeneric = pkgs.python3.withPackages (ps: [
             ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
             ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; })
@@ -57,14 +57,17 @@
             ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
           ]);
 
-          # If you want fully from-source PyTorch, swap the -bin packages here.
+          # Swap to from-source PyTorch here if/when you want to build locally.
           pyEnvOpt = pyEnvGeneric;
 
-          # Zen2 flags script from overlay
+          # Zen2 flags script (Bash env exports) from overlay
           znver2File = pkgs.nekoZnver2Env;
+
         in
         {
-          # === your original default shell (kept functional) ===
+          # ----------------------------
+          # Existing shells (kept)
+          # ----------------------------
           default = pkgs.mkShell {
             buildInputs = [
               pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just
@@ -87,7 +90,6 @@
             '';
           };
 
-          # === your original GPU shell (kept functional, minor tidy) ===
           gpu = pkgs.mkShell {
             packages = with pkgs; [
               ffmpeg pkgconf libvpx just
@@ -120,7 +122,6 @@ PY
             '';
           };
 
-          # === your original docker mgmt shell (kept) ===
           neko = pkgs.mkShell {
             buildInputs = [
               pkgs.colima pkgs.docker pkgs.docker-buildx pkgs.docker-compose
@@ -162,20 +163,20 @@ PY
             '';
           };
 
-          # === NEW: CPU-optimized shell (znver2) ===
+          # ----------------------------
+          # NEW: optimized shells
+          # ----------------------------
           cpu-opt = pkgs.mkShell {
             buildInputs = [ pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just pyEnvOpt ];
             shellHook = ''
               ${loadDotenv}
               ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
-                # Pull in znver2 flags only on Linux
                 source ${znver2File}
                 echo "[cpu-opt] Using znver2 flags: $NIX_CFLAGS_COMPILE"
               ''}
             '';
           };
 
-          # === NEW: GPU-optimized shell (znver2 + sm_86) ===
           gpu-opt = pkgs.mkShell {
             packages = with pkgs; [
               ffmpeg pkgconf libvpx just
@@ -195,9 +196,12 @@ PY
       );
     in
     {
+      # Dev shells
       devShells = devShellsBySystem;
 
-      # --- Docker images for x86_64-linux ---
+      # ----------------------------
+      # Docker images (x86_64-linux)
+      # ----------------------------
       packages.x86_64-linux =
         let
           pkgs = import nixpkgs {
@@ -226,6 +230,7 @@ PY
 
           pyEnvOpt = pyEnvGeneric; # flip to from-source if desired
 
+          # Small runner that executes your agent
           runnerGeneric = pkgs.writeShellScriptBin "neko-agent" ''
             exec ${pyEnvGeneric}/bin/python ${./src/agent.py} "$@"
           '';
@@ -237,12 +242,20 @@ PY
             "PYTHONUNBUFFERED=1"
             "NEKO_LOGLEVEL=INFO"
           ];
+
+          # helper to assemble a root FS with /bin symlinks (replaces deprecated `contents`)
+          mkRoot = paths: pkgs.buildEnv {
+            name = "image-root";
+            inherit paths;
+            pathsToLink = [ "/bin" ];
+          };
         in
         {
-          # Portable CUDA image (includes PTX: works on >8.6, slower first start)
+          # Portable CUDA image (includes PTX; works beyond 8.6)
           neko-agent-docker-generic = pkgs.dockerTools.buildImage {
             name = "neko-agent:cuda12.8-generic";
-            contents = [
+            created = "now";
+            copyToRoot = mkRoot [
               runnerGeneric pyEnvGeneric
               cuda.cudatoolkit cuda.cudnn cuda.nccl
               pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
@@ -256,14 +269,15 @@ PY
                 "TORCH_CUDA_ARCH_LIST=8.6+PTX"
               ];
               WorkingDir = "/workspace";
-              Entrypoint = [ "${runnerGeneric}/bin/neko-agent" ];
+              Entrypoint = [ "/bin/neko-agent" ];
             };
           };
 
-          # Optimized CUDA image (sm_86 only + znver2 flags)
+          # Optimized CUDA image (sm_86 only + znver2 CPU flags)
           neko-agent-docker-opt = pkgs.dockerTools.buildImage {
             name = "neko-agent:cuda12.8-sm86-v3";
-            contents = [
+            created = "now";
+            copyToRoot = mkRoot [
               runnerOpt pyEnvOpt
               cuda.cudatoolkit cuda.cudnn cuda.nccl
               pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
@@ -280,7 +294,7 @@ PY
                 "RUSTFLAGS=-C target-cpu=znver2 -C target-feature=+sse2,+sse4.2,+avx,+avx2,+fma,+bmi1,+bmi2 -C link-arg=-Wl,-O1 -C link-arg=--as-needed"
               ];
               WorkingDir = "/workspace";
-              Entrypoint = [ "${runnerOpt}/bin/neko-agent" ];
+              Entrypoint = [ "/bin/neko-agent" ];
             };
           };
         };

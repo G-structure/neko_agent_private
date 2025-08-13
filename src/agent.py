@@ -740,9 +740,15 @@ class NekoAgent:
                 await self.signaler.connect_with_backoff()
 
                 # Request media and host on connect
-                await self.signaler.send({"event": "signal/request", "payload": {"video": {}, "audio": {} if self.audio else {}}})
+                # audio payload must explicitly disable when requested; default is enabled
+                await self.signaler.send({
+                    "event": "signal/request",
+                    "payload": {
+                        "video": {},
+                        "audio": ({}) if self.audio else ({"disabled": True}),
+                    },
+                })
                 await self.signaler.send({"event": "control/request"})
-                await self.signaler.send({"event": "session/watch", "payload": {"id": "main"}})
 
                 control_q = self.signaler.broker.topic_queue("control")
                 offer_msg = None

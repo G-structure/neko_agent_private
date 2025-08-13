@@ -2,6 +2,15 @@
 """
 agent.py - Production-ready ShowUI-2B Neko v3 WebRTC GUI agent with deterministic shutdown.
 
+12-Factor App compliant refactor:
+- Centralized configuration via Settings dataclass
+- All side effects moved to main() (no side effects in imports/init)
+- JSON logging support via NEKO_LOG_FORMAT environment variable
+- $PORT takes priority over NEKO_METRICS_PORT for metrics server
+- Frame/click saving uses /tmp/neko-agent/ for relative paths with explicit logging
+- Added --healthcheck CLI flag for configuration validation
+- Preserved all existing CLI flags and behavior including on-demand host control
+
 Highlights (Python 3.11+ / 3.13-ready):
 - TaskGroup lifecycle: all child tasks cancelled/awaited for prompt exit.
 - WebSocket client: tidy read/send loops; await close() and wait_closed() when available.
@@ -36,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Set
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 # --- third-party
 import torch
@@ -61,58 +71,217 @@ from aiortc.sdp import candidate_from_sdp
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 
 # ----------------------
-# Configuration / ENV
+# Configuration Settings
 # ----------------------
-REPO_ID              = os.environ.get("REPO_ID", "showlab/ShowUI-2B")
-SIZE_SHORTEST_EDGE   = int(os.environ.get("SIZE_SHORTEST_EDGE", 224))
-SIZE_LONGEST_EDGE    = int(os.environ.get("SIZE_LONGEST_EDGE", 1344))
-DEFAULT_WS           = os.environ.get("NEKO_WS", "wss://neko.example.com/api/ws")
-DEFAULT_METRIC_PORT  = int(os.environ.get("NEKO_METRICS_PORT", 9000))
-MAX_STEPS            = int(os.environ.get("NEKO_MAX_STEPS", 8))
-AUDIO_DEFAULT        = bool(int(os.environ.get("NEKO_AUDIO", "1")))
-FRAME_SAVE_PATH      = os.environ.get("FRAME_SAVE_PATH", None)
-CLICK_SAVE_PATH      = os.environ.get("CLICK_SAVE_PATH", None)
-OFFLOAD_FOLDER       = os.environ.get("OFFLOAD_FOLDER", "./offload")
-REFINEMENT_STEPS     = int(os.environ.get("REFINEMENT_STEPS", "5"))
-NEKO_LOGFILE         = os.environ.get("NEKO_LOGFILE", None)
-NEKO_LOGLEVEL        = os.environ.get("NEKO_LOGLEVEL", "INFO")
-
-NEKO_ICE_POLICY      = os.environ.get("NEKO_ICE_POLICY", "strict")  # "strict" or "all"
-NEKO_STUN_URL        = os.environ.get("NEKO_STUN_URL", "stun:stun.l.google.com:19302")
-NEKO_TURN_URL        = os.environ.get("NEKO_TURN_URL")
-NEKO_TURN_USER       = os.environ.get("NEKO_TURN_USER")
-NEKO_TURN_PASS       = os.environ.get("NEKO_TURN_PASS")
-
-# Optional periodic RTCP keepalive (helps some NAT/TURN deployments). 0=off, 1=on.
-NEKO_RTCP_KEEPALIVE  = bool(int(os.environ.get("NEKO_RTCP_KEEPALIVE", "0")))
-# Optional hard-exit guard delay after cleanup (milliseconds). 0 disables.
-FORCE_EXIT_GUARD_MS  = int(os.environ.get("NEKO_FORCE_EXIT_GUARD_MS", "0"))
-# How many initial jittery frames to ignore after we start receiving
-NEKO_SKIP_INITIAL_FRAMES = int(os.environ.get("NEKO_SKIP_INITIAL_FRAMES", "5"))
+@dataclass
+class Settings:
+    """Centralized configuration settings loaded from environment variables.
+    
+    This class follows 12-Factor App principles by reading all configuration
+    from environment variables once at startup rather than throughout the code.
+    """
+    # Model configuration
+    repo_id: str
+    size_shortest_edge: int
+    size_longest_edge: int
+    
+    # Network configuration
+    default_ws: str
+    neko_ice_policy: str
+    neko_stun_url: str
+    neko_turn_url: Optional[str]
+    neko_turn_user: Optional[str]
+    neko_turn_pass: Optional[str]
+    
+    # Agent behavior
+    max_steps: int
+    audio_default: bool
+    refinement_steps: int
+    neko_rtcp_keepalive: bool
+    force_exit_guard_ms: int
+    neko_skip_initial_frames: int
+    
+    # Logging configuration
+    log_level: str
+    log_file: Optional[str]
+    log_format: str  # 'text' or 'json'
+    
+    # Paths and storage
+    frame_save_path: Optional[str]
+    click_save_path: Optional[str]
+    offload_folder: str
+    
+    # Metrics configuration
+    metrics_port: int  # Uses $PORT with fallback to NEKO_METRICS_PORT
+    
+    # Other settings
+    run_id: Optional[str]
+    
+    @classmethod
+    def from_env(cls) -> 'Settings':
+        """Load settings from environment variables.
+        
+        Uses $PORT with fallback to NEKO_METRICS_PORT for metrics server port.
+        Resolves relative paths for frame/click saving to use /tmp/neko-agent/.
+        """
+        # Handle metrics port: $PORT takes priority over NEKO_METRICS_PORT
+        port = os.environ.get("PORT")
+        if port is not None:
+            try:
+                metrics_port = int(port)
+            except ValueError:
+                metrics_port = int(os.environ.get("NEKO_METRICS_PORT", "9000"))
+        else:
+            metrics_port = int(os.environ.get("NEKO_METRICS_PORT", "9000"))
+        
+        # Handle frame/click save paths - use /tmp/neko-agent/ for relative paths
+        frame_save_path = os.environ.get("FRAME_SAVE_PATH")
+        click_save_path = os.environ.get("CLICK_SAVE_PATH")
+        
+        if frame_save_path and not os.path.isabs(frame_save_path):
+            frame_save_path = f"/tmp/neko-agent/{frame_save_path}"
+        
+        if click_save_path and not os.path.isabs(click_save_path):
+            click_save_path = f"/tmp/neko-agent/{click_save_path}"
+        
+        return cls(
+            repo_id=os.environ.get("REPO_ID", "showlab/ShowUI-2B"),
+            size_shortest_edge=int(os.environ.get("SIZE_SHORTEST_EDGE", "224")),
+            size_longest_edge=int(os.environ.get("SIZE_LONGEST_EDGE", "1344")),
+            default_ws=os.environ.get("NEKO_WS", "wss://neko.example.com/api/ws"),
+            max_steps=int(os.environ.get("NEKO_MAX_STEPS", "8")),
+            audio_default=bool(int(os.environ.get("NEKO_AUDIO", "1"))),
+            frame_save_path=frame_save_path,
+            click_save_path=click_save_path,
+            offload_folder=os.environ.get("OFFLOAD_FOLDER", "./offload"),
+            refinement_steps=int(os.environ.get("REFINEMENT_STEPS", "5")),
+            log_file=os.environ.get("NEKO_LOGFILE"),
+            log_level=os.environ.get("NEKO_LOGLEVEL", "INFO"),
+            log_format=os.environ.get("NEKO_LOG_FORMAT", "text").lower(),
+            neko_ice_policy=os.environ.get("NEKO_ICE_POLICY", "strict"),
+            neko_stun_url=os.environ.get("NEKO_STUN_URL", "stun:stun.l.google.com:19302"),
+            neko_turn_url=os.environ.get("NEKO_TURN_URL"),
+            neko_turn_user=os.environ.get("NEKO_TURN_USER"),
+            neko_turn_pass=os.environ.get("NEKO_TURN_PASS"),
+            neko_rtcp_keepalive=bool(int(os.environ.get("NEKO_RTCP_KEEPALIVE", "0"))),
+            force_exit_guard_ms=int(os.environ.get("NEKO_FORCE_EXIT_GUARD_MS", "0")),
+            neko_skip_initial_frames=int(os.environ.get("NEKO_SKIP_INITIAL_FRAMES", "5")),
+            metrics_port=metrics_port,
+            run_id=os.environ.get("NEKO_RUN_ID"),
+        )
+    
+    def validate(self) -> List[str]:
+        """Validate configuration settings and return list of errors.
+        
+        Used by --healthcheck flag to validate configuration.
+        """
+        errors = []
+        
+        if self.size_shortest_edge <= 0:
+            errors.append("SIZE_SHORTEST_EDGE must be positive")
+        if self.size_longest_edge <= 0:
+            errors.append("SIZE_LONGEST_EDGE must be positive")
+        if self.max_steps <= 0:
+            errors.append("NEKO_MAX_STEPS must be positive")
+        if self.refinement_steps <= 0:
+            errors.append("REFINEMENT_STEPS must be positive")
+        if self.metrics_port <= 0 or self.metrics_port > 65535:
+            errors.append("Metrics port must be between 1 and 65535")
+        if self.neko_ice_policy not in ("strict", "all"):
+            errors.append("NEKO_ICE_POLICY must be 'strict' or 'all'")
+        if self.log_format not in ("text", "json"):
+            errors.append("NEKO_LOG_FORMAT must be 'text' or 'json'")
+        if self.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+            errors.append("NEKO_LOGLEVEL must be valid logging level")
+        
+        return errors
 
 # ----------------------
-# Logging
+# Logging Setup Functions
 # ----------------------
-logging.basicConfig(
-    level=NEKO_LOGLEVEL,
-    format='[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
-    datefmt='%H:%M:%S'
-)
-logging.getLogger("websockets").setLevel(logging.WARNING)
-logging.getLogger("aiortc").setLevel(logging.WARNING)
-logging.getLogger("aioice").setLevel(logging.WARNING)
-logging.getLogger("asyncio").setLevel(logging.ERROR)
-logger = logging.getLogger("neko_agent")
+def setup_logging(settings: Settings) -> logging.Logger:
+    """Configure logging based on settings.
+    
+    Supports both text and JSON logging formats based on NEKO_LOG_FORMAT.
+    """
+    # Clear any existing handlers
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+    
+    # Configure format based on settings
+    if settings.log_format == "json":
+        formatter = JsonFormatter()
+    else:
+        formatter = logging.Formatter(
+            '[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
+            datefmt='%H:%M:%S'
+        )
+    
+    # Setup console handler
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    root_logger.addHandler(console_handler)
+    root_logger.setLevel(settings.log_level.upper())
+    
+    # Setup file handler if specified
+    if settings.log_file:
+        try:
+            file_handler = logging.FileHandler(settings.log_file)
+            file_handler.setFormatter(formatter)
+            root_logger.addHandler(file_handler)
+        except Exception as e:
+            print(f"Failed to set up file logging to {settings.log_file}: {e}", file=sys.stderr)
+    
+    # Configure third-party logger levels
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    logging.getLogger("aiortc").setLevel(logging.WARNING)
+    logging.getLogger("aioice").setLevel(logging.WARNING)
+    logging.getLogger("asyncio").setLevel(logging.ERROR)
+    
+    logger = logging.getLogger("neko_agent")
+    
+    # Log frame/click saving configuration if enabled
+    if settings.frame_save_path:
+        logger.info("Frame saving enabled: %s", settings.frame_save_path)
+        # Ensure directory exists
+        os.makedirs(os.path.dirname(settings.frame_save_path) or '/tmp/neko-agent', exist_ok=True)
+    
+    if settings.click_save_path:
+        logger.info("Click action saving enabled: %s", settings.click_save_path)
+        # Ensure directory exists
+        dir_path = settings.click_save_path if os.path.isdir(settings.click_save_path) else os.path.dirname(settings.click_save_path)
+        if dir_path:
+            os.makedirs(dir_path, exist_ok=True)
+        else:
+            os.makedirs('/tmp/neko-agent', exist_ok=True)
+    
+    return logger
 
-# Optional file handler
-if NEKO_LOGFILE:
-    try:
-        fh = logging.FileHandler(NEKO_LOGFILE)
-        fh.setFormatter(logging.Formatter('[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s'))
-        logging.getLogger().addHandler(fh)
-        logger.info("File logging enabled: %s", NEKO_LOGFILE)
-    except Exception as e:
-        logger.error("Failed to set up file logging to %s: %s", NEKO_LOGFILE, e)
+class JsonFormatter(logging.Formatter):
+    """JSON formatter for structured logging."""
+    
+    def format(self, record: logging.LogRecord) -> str:
+        log_entry = {
+            'timestamp': self.formatTime(record, self.datefmt),
+            'level': record.levelname,
+            'logger': record.name,
+            'message': record.getMessage(),
+        }
+        
+        # Add exception info if present
+        if record.exc_info:
+            log_entry['exception'] = self.formatException(record.exc_info)
+        
+        # Add extra fields
+        for key, value in record.__dict__.items():
+            if key not in ('name', 'msg', 'args', 'levelname', 'levelno', 'pathname', 'filename',
+                          'module', 'exc_info', 'exc_text', 'stack_info', 'lineno', 'funcName',
+                          'created', 'msecs', 'relativeCreated', 'thread', 'threadName',
+                          'processName', 'process', 'getMessage', 'message'):
+                log_entry[key] = value
+        
+        return json.dumps(log_entry)
 
 # ----------------------
 # Metrics
@@ -250,7 +419,7 @@ def clamp_xy(x:int,y:int,size:Tuple[int,int]) -> Tuple[int,int]:
     w,h = size
     return max(0,min(x,w-1)), max(0,min(y,h-1))
 
-def resize_and_validate_image(image: Image.Image) -> Image.Image:
+def resize_and_validate_image(image: Image.Image, settings: Settings, logger: logging.Logger) -> Image.Image:
     """Resize image if it exceeds maximum dimensions while preserving aspect ratio.
 
     This function checks if the image's longest edge exceeds ``SIZE_LONGEST_EDGE``
@@ -266,8 +435,8 @@ def resize_and_validate_image(image: Image.Image) -> Image.Image:
     """
     ow,oh = image.size
     me = max(ow,oh)
-    if me > SIZE_LONGEST_EDGE:
-        scale = SIZE_LONGEST_EDGE / me
+    if me > settings.size_longest_edge:
+        scale = settings.size_longest_edge / me
         nw,nh = int(ow*scale), int(oh*scale)
         t0 = time.monotonic()
         image = image.resize((nw,nh), Image.LANCZOS)
@@ -275,7 +444,7 @@ def resize_and_validate_image(image: Image.Image) -> Image.Image:
         logger.info("Resized %dx%d -> %dx%d", ow, oh, nw, nh)
     return image
 
-def save_atomic(img: Image.Image, path: str) -> None:
+def save_atomic(img: Image.Image, path: str, logger: logging.Logger) -> None:
     """Atomically save an image to disk using a temporary file and rename.
 
     This function provides atomic file writes by first writing to a temporary
@@ -320,7 +489,7 @@ def save_atomic(img: Image.Image, path: str) -> None:
         raise
 
 
-def frame_to_pil_image(frame: Any) -> Image.Image:
+def frame_to_pil_image(frame: Any, settings: Settings, logger: logging.Logger) -> Image.Image:
     """Convert a video frame object into a PIL Image, with robustness.
 
     This function attempts to convert a given video frame (expected to be an
@@ -365,9 +534,10 @@ def frame_to_pil_image(frame: Any) -> Image.Image:
             logger.debug("Recovered frame via to_ndarray fallback after to_image error: %r", e1)
         except Exception as e2:
             raise RuntimeError(f"frame->image failed: to_image={e1!r}; to_ndarray={e2!r}")
-    if FRAME_SAVE_PATH:
+    if settings.frame_save_path:
         with contextlib.suppress(Exception):
-            save_atomic(rgb, FRAME_SAVE_PATH)
+            save_atomic(rgb, settings.frame_save_path, logger)
+            logger.debug("Saved frame to %s", settings.frame_save_path)
     return rgb
 
 def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> Image.Image:
@@ -422,7 +592,7 @@ def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> 
 # ----------------------
 # Parsing LLM actions
 # ----------------------
-def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[str,Any]]:
+def safe_parse_action(output_text: str, nav_mode: str="web", logger: Optional[logging.Logger] = None) -> Optional[Dict[str,Any]]:
     """Parse and validate LLM output text into a structured action dictionary.
 
     This function attempts to parse LLM output text as JSON or Python literal,
@@ -445,26 +615,30 @@ def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[st
         try:
             act = ast.literal_eval(output_text)
         except (ValueError, SyntaxError) as e:
-            logger.error("Parse error: %s | Raw=%r", e, output_text)
+            if logger:
+                logger.error("Parse error: %s | Raw=%r", e, output_text)
             parse_errors.inc()
             return None
 
     if isinstance(act, (tuple, list)) and len(act) > 0:
-        logger.info("Model returned multiple actions, using first one: %r", act)
+        if logger:
+            logger.info("Model returned multiple actions, using first one: %r", act)
         act = act[0]
 
     try:
         assert isinstance(act, dict)
         typ = act.get("action")
         if typ not in ACTION_SPACES.get(nav_mode, []):
-            logger.warning("Non-whitelisted action: %r", typ)
+            if logger:
+                logger.warning("Non-whitelisted action: %r", typ)
             parse_errors.inc()
             return None
         for k in ("action","value","position"):
             assert k in act, f"Missing key {k}"
         return act
     except AssertionError as e:
-        logger.error("Schema validation error: %s | Parsed=%r", e, act)
+        if logger:
+            logger.error("Schema validation error: %s | Parsed=%r", e, act)
         parse_errors.inc()
         return None
 
@@ -828,7 +1002,7 @@ class WebRTCFrameSource(FrameSource):
         :rtype: None
         """
         frame_count = 0
-        skip_initial = NEKO_SKIP_INITIAL_FRAMES
+        skip_initial = self.settings.neko_skip_initial_frames
         last_warn = 0.0  # throttle warning spam
         try:
             while self._running:
@@ -839,7 +1013,7 @@ class WebRTCFrameSource(FrameSource):
                         continue
                     if not hasattr(frame, "to_image") and not hasattr(frame, "to_ndarray"):
                         continue
-                    img = frame_to_pil_image(frame)
+                    img = frame_to_pil_image(frame, self.settings, self.logger)
                     w,h = img.size
                     if w < 32 or h < 32 or w > 8192 or h > 8192:
                         continue
@@ -1247,11 +1421,11 @@ class NekoAgent:
             if urls:
                 ice_servers.append(RTCIceServer(urls=urls, username=username, credential=credential))
 
-        if NEKO_ICE_POLICY != "strict":
-            ice_servers.append(RTCIceServer(urls=[NEKO_STUN_URL]))
-            if NEKO_TURN_URL:
-                ice_servers.append(RTCIceServer(urls=[NEKO_TURN_URL + "?transport=tcp"],
-                                                username=NEKO_TURN_USER, credential=NEKO_TURN_PASS))
+        if self.settings.neko_ice_policy != "strict":
+            ice_servers.append(RTCIceServer(urls=[self.settings.neko_stun_url]))
+            if self.settings.neko_turn_url:
+                ice_servers.append(RTCIceServer(urls=[self.settings.neko_turn_url + "?transport=tcp"],
+                                                username=self.settings.neko_turn_user, credential=self.settings.neko_turn_pass))
 
         config = RTCConfiguration(iceServers=ice_servers)
         pc = RTCPeerConnection(config)
@@ -1271,7 +1445,7 @@ class NekoAgent:
         def _on_cs():
             logger.info("connectionState -> %s", pc.connectionState)
             # Optional RTCP keepalive once fully connected
-            if NEKO_RTCP_KEEPALIVE and pc.connectionState == "connected" and not hasattr(self, "_rtcp_task"):
+            if self.settings.neko_rtcp_keepalive and pc.connectionState == "connected" and not hasattr(self, "_rtcp_task"):
                 async def rtcp_keepalive():
                     logger.info("RTCP keepalive task starting")
                     count = 0
@@ -1646,7 +1820,7 @@ class NekoAgent:
                         continue
 
                     no_img_since = time.monotonic()
-                    img = resize_and_validate_image(img)
+                    img = resize_and_validate_image(img, self.settings, self.logger)
                     act = await self._navigate_once(img, history, step)
                     if not act or act.get("action") == "ANSWER":
                         break
@@ -1864,7 +2038,7 @@ class NekoAgent:
 
             out_ids = [o[len(i):] for o,i in zip(gen, inputs.input_ids)]
             raw_output = self.processor.batch_decode(out_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0].strip()
-            act = safe_parse_action(raw_output, nav_mode=self.nav_mode)
+            act = safe_parse_action(raw_output, nav_mode=self.nav_mode, logger=self.logger)
             logger.info("Raw model output: %s", raw_output)
 
             # Optional refinement: only if model emitted normalized 'x'/'y' fields for CLICK
@@ -1892,16 +2066,17 @@ class NekoAgent:
         actions_executed.labels(action_type=typ if typ in ALLOWED_ACTIONS else "UNSUPPORTED").inc()
         logger.info("Chosen action (step=%d): %s", step, json.dumps(act or {}))
 
-        if act and CLICK_SAVE_PATH:
+        if act and self.settings.click_save_path:
             with contextlib.suppress(Exception):
                 marked = draw_action_markers(original_img, act, step)
                 ts = time.monotonic()
                 fname = f"action_step_{step:03d}_{ts:.3f}_{act.get('action','unknown')}.png"
-                path = os.path.join(CLICK_SAVE_PATH, fname) if os.path.isdir(CLICK_SAVE_PATH) else f"{CLICK_SAVE_PATH}_{fname}"
+                path = os.path.join(self.settings.click_save_path, fname) if os.path.isdir(self.settings.click_save_path) else f"{self.settings.click_save_path}_{fname}"
                 dirpath = os.path.dirname(path)
                 if dirpath:
                     os.makedirs(dirpath, exist_ok=True)
-                save_atomic(marked, path)
+                save_atomic(marked, path, self.logger)
+                self.logger.debug("Saved click action visualization to %s", path)
                 logger.info("Saved action frame: %s", path)
 
         if act:
@@ -2247,8 +2422,8 @@ class NekoAgent:
             await asyncio.sleep(0.2)
 
             # Optional hard-exit guard if non-daemon threads linger
-            if FORCE_EXIT_GUARD_MS > 0:
-                await asyncio.sleep(FORCE_EXIT_GUARD_MS / 1000.0)
+            if self.settings.force_exit_guard_ms > 0:
+                await asyncio.sleep(self.settings.force_exit_guard_ms / 1000.0)
                 import threading, os as _os
                 actives = [t for t in threading.enumerate()
                            if t.is_alive() and t is not threading.current_thread() and not t.daemon]
@@ -2287,12 +2462,31 @@ class NekoAgent:
 # ----------------------
 # Entry Point / Boot
 # ----------------------
+def start_metrics_server(port: int, logger: logging.Logger) -> Tuple[Any, Any]:
+    """Start Prometheus metrics server.
+    
+    Returns tuple of (server, thread) for clean shutdown.
+    """
+    try:
+        ret = start_http_server(port)
+        if isinstance(ret, tuple) and len(ret) == 2:
+            server, thread = ret
+        else:
+            server, thread = ret, None
+        logger.info("Metrics server started on port %d", port)
+        return server, thread
+    except Exception as e:
+        logger.error("Failed to start metrics server on port %d: %s", port, e)
+        return None, None
+
 async def main() -> None:
     """Main entry point for the Neko agent application.
 
-    This function handles command line argument parsing, model loading,
-    authentication (REST login if needed), and agent initialization.
+    This function handles command line argument parsing, configuration loading,
+    logging setup, model loading, metrics server startup, authentication 
+    (REST login if needed), and agent initialization.
     It supports both direct WebSocket connections and REST-based login.
+    Follows 12-Factor App principles with centralized configuration.
 
     :return: None
     :rtype: None
@@ -2303,24 +2497,49 @@ async def main() -> None:
     p.add_argument("--ws",         default=os.environ.get("NEKO_WS", None), help="wss://…/api/ws?token=…  (direct; else REST)")
     p.add_argument("--task",       default=os.environ.get("NEKO_TASK", "Search the weather"), help="Navigation task")
     p.add_argument("--mode",       default=os.environ.get("NEKO_MODE", "web"), choices=list(ACTION_SPACES.keys()), help="Mode: web or phone")
-    p.add_argument("--max-steps",  type=int, default=MAX_STEPS, help="Max navigation steps")
-    p.add_argument("--metrics-port", type=int, default=DEFAULT_METRIC_PORT, help="Prometheus metrics port")
+    p.add_argument("--max-steps",  type=int, help="Max navigation steps (overrides env)")
+    p.add_argument("--metrics-port", type=int, help="Prometheus metrics port (overrides env and $PORT)")
     p.add_argument("--loglevel",   default=os.environ.get("NEKO_LOGLEVEL","INFO"), help="Logging level")
     p.add_argument("--no-audio",   dest="audio", action="store_false", help="Disable audio stream")
     p.add_argument("--online",     action="store_true", help="Keep running after task completes and wait for more commands")
     p.add_argument("--neko-url",   default=os.environ.get("NEKO_URL",None), help="Base https://host for REST login")
     p.add_argument("--username",   default=os.environ.get("NEKO_USER",None), help="REST username")
     p.add_argument("--password",   default=os.environ.get("NEKO_PASS",None), help="REST password")
-    p.set_defaults(audio=AUDIO_DEFAULT)
+    p.add_argument("--healthcheck", action="store_true", help="Validate configuration and exit")
+    p.set_defaults(audio=None)  # Will use settings.audio_default if None
     args = p.parse_args()
-
-    logging.getLogger().setLevel(args.loglevel.upper())
+    
+    # Load configuration from environment
+    settings = Settings.from_env()
+    
+    # Handle --healthcheck flag
+    if args.healthcheck:
+        errors = settings.validate()
+        if errors:
+            print("Configuration validation failed:", file=sys.stderr)
+            for error in errors:
+                print(f"  - {error}", file=sys.stderr)
+            sys.exit(1)
+        else:
+            print("Configuration validation passed")
+            sys.exit(0)
+    
+    # Setup logging
+    logger = setup_logging(settings)
+    
+    # Override log level if specified via CLI
+    if args.loglevel:
+        logging.getLogger().setLevel(args.loglevel.upper())
 
     # In online mode, ignore any provided task and start idle.
     if args.online:
         if args.task and args.task.strip():
             logger.info("--online specified; ignoring initial --task and waiting for chat tasks.")
         args.task = ""
+
+    # Start metrics server
+    metrics_port = args.metrics_port if args.metrics_port is not None else settings.metrics_port
+    metrics_server, metrics_thread = start_metrics_server(metrics_port, logger)
 
     logger.info("Loading model/processor ...")
     device = "cpu"
@@ -2341,18 +2560,18 @@ async def main() -> None:
             dtype = torch.float32
         device = "mps"
         logger.info("Apple MPS detected")
-        os.makedirs(OFFLOAD_FOLDER, exist_ok=True)
+        os.makedirs(settings.offload_folder, exist_ok=True)
     else:
         logger.warning("No GPU acceleration available - using CPU")
 
     model_kwargs: Dict[str, Any] = {"torch_dtype": dtype, "device_map": "auto"}
     if device == "mps":
-        model_kwargs.update({"offload_folder": OFFLOAD_FOLDER, "offload_state_dict": True})
+        model_kwargs.update({"offload_folder": settings.offload_folder, "offload_state_dict": True})
 
-    model = Qwen2VLForConditionalGeneration.from_pretrained(REPO_ID, **model_kwargs).eval()
+    model = Qwen2VLForConditionalGeneration.from_pretrained(settings.repo_id, **model_kwargs).eval()
     processor = AutoProcessor.from_pretrained(
-        REPO_ID,
-        size={"shortest_edge": SIZE_SHORTEST_EDGE, "longest_edge": SIZE_LONGEST_EDGE},
+        settings.repo_id,
+        size={"shortest_edge": settings.size_shortest_edge, "longest_edge": settings.size_longest_edge},
         trust_remote_code=True
     )
 
@@ -2363,7 +2582,7 @@ async def main() -> None:
         logger.info("GPU memory allocated: %.2fGB", allocated_memory)
 
     ws_url = args.ws
-    if not ws_url or ws_url == DEFAULT_WS:
+    if not ws_url or ws_url == settings.default_ws:
         if not (args.neko_url and args.username and args.password):
             p.error("Provide --ws OR all of --neko-url, --username, --password")
         if any(a.startswith("--password") or a.startswith("--username") for a in sys.argv):
@@ -2384,18 +2603,34 @@ async def main() -> None:
     elif any((args.neko_url, args.username, args.password)):
         print("[WARN] --ws provided; ignoring REST args", file=sys.stderr)
 
+    # Create agent with dependency injection (no side effects in constructor)
     agent = NekoAgent(
         model=model,
         processor=processor,
         ws_url=ws_url,
         nav_task=args.task,
         nav_mode=args.mode,
+        settings=settings,
+        logger=logger,
         max_steps=args.max_steps,
-        metrics_port=args.metrics_port,
+        metrics_port=metrics_port,
         audio=args.audio,
         online=args.online,
     )
-    await agent.run()
+    
+    # Inject metrics server handles for clean shutdown
+    agent._metrics_server = metrics_server
+    agent._metrics_thread = metrics_thread
+    try:
+        await agent.run()
+    finally:
+        # Clean up metrics server
+        if metrics_server and hasattr(metrics_server, 'shutdown'):
+            try:
+                metrics_server.shutdown()
+                logger.info("Metrics server shut down")
+            except Exception as e:
+                logger.error("Error shutting down metrics server: %s", e)
 
 if __name__ == "__main__":
     asyncio.run(main())

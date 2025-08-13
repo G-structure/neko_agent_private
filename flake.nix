@@ -49,15 +49,24 @@
 
           # Portable Python env (CUDA wheels)
           pyEnvGeneric = pkgs.python3.withPackages (ps: [
-            ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
-            ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; })
-            ps.pillow ps.websockets ps."prometheus-client" ps.av
+            ps."torch-bin"
+            ps."torchvision-bin"
+            ps."torchaudio-bin"
+            ps.transformers
+            (ps.accelerate.override { torch = ps."torch-bin"; })
+            ps.pillow
+            ps.websockets
+            ps."prometheus-client"
+            ps.av
             pkgs.python3Packages.pylibsrtp
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
-            ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
-            # --- MosaicML Streaming and common runtime deps ---
             pkgs.python3Packages.streaming
+            ps.numpy
+            ps.scipy
+            ps.requests
+            ps.setuptools
+            ps.wheel
             ps.zstandard
             ps.xxhash
             ps.tqdm
@@ -71,22 +80,32 @@
 
         in
         {
-          # ----------------------------
-          # Existing shells (kept)
-          # ----------------------------
           default = pkgs.mkShell {
             buildInputs = [
-              pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just
+              pkgs.ffmpeg
+              pkgs.pkgconf
+              pkgs.libvpx
+              pkgs.just
               pkgs.python3Packages.pylibsrtp
               pkgs.python3Packages.aioice
               pkgs.python3Packages.aiortc
-              # MosaicML Streaming + deps
               pkgs.python3Packages.streaming
               (pkgs.python3.withPackages (ps: with ps; [
-                transformers torch torchvision pillow accelerate websockets prometheus-client av
-                zstandard xxhash tqdm
+                transformers
+                torch
+                torchvision
+                pillow
+                accelerate
+                websockets
+                prometheus-client
+                av
+                zstandard
+                xxhash
+                tqdm
               ]))
-              pkgs.nodejs_20 pkgs.claude-code pkgs.nodePackages.npm
+              pkgs.nodejs_20
+              # pkgs.claude-code
+              pkgs.nodePackages.npm
             ];
             shellHook = ''
               ${loadDotenv}
@@ -97,25 +116,49 @@
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+                npm install -g @anthropic-ai/claude-code
               fi
             '';
           };
 
           gpu = pkgs.mkShell {
             packages = with pkgs; [
-              ffmpeg pkgconf libvpx just
-              cuda.cudatoolkit cuda.cudnn cuda.nccl
+              ffmpeg
+              pkgconf
+              libvpx
+              just
+              cuda.cudatoolkit
+              cuda.cudnn
+              cuda.nccl
               (python3.withPackages (ps: [
-                ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
-                ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; }) ps.pillow
-                ps.websockets ps."prometheus-client" ps.av
-                pkgs.python3Packages.pylibsrtp pkgs.python3Packages.aioice pkgs.python3Packages.aiortc
-                ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
-                # MosaicML Streaming + deps
+                ps."torch-bin"
+                ps."torchvision-bin"
+                ps."torchaudio-bin"
+                ps.transformers
+                (ps.accelerate.override { torch = ps."torch-bin"; })
+                ps.pillow
+                ps.websockets
+                ps."prometheus-client"
+                ps.av
+                pkgs.python3Packages.pylibsrtp
+                pkgs.python3Packages.aioice
+                pkgs.python3Packages.aiortc
                 pkgs.python3Packages.streaming
-                ps.zstandard ps.xxhash ps.tqdm
+                ps.numpy
+                ps.scipy
+                ps.requests
+                ps.setuptools
+                ps.wheel
+                ps.zstandard
+                ps.xxhash
+                ps.tqdm
               ]))
-              nodejs_20 claude-code nodePackages.npm git curl wget
+              nodejs_20
+              # claude-code
+              nodePackages.npm
+              git
+              curl
+              wget
             ];
             shellHook = ''
               ${loadDotenv}
@@ -133,14 +176,21 @@ PY
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+                npm install -g @anthropic-ai/claude-code
               fi
             '';
           };
 
           neko = pkgs.mkShell {
             buildInputs = [
-              pkgs.colima pkgs.docker pkgs.docker-buildx pkgs.docker-compose
-              pkgs.curl pkgs.jq pkgs.nodejs_20 pkgs.nodePackages.npm
+              pkgs.colima
+              pkgs.docker
+              pkgs.docker-buildx
+              pkgs.docker-compose
+              pkgs.curl
+              pkgs.jq
+              pkgs.nodejs_20
+              pkgs.nodePackages.npm
               (pkgs.writeShellScriptBin "neko-services" ''
                 COMPOSE_FILE="${./docker-compose.yml}"
                 ensure_colima() {
@@ -174,15 +224,16 @@ PY
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+                npm install -g @anthropic-ai/claude-code
               fi
             '';
           };
 
-          # ----------------------------
-          # NEW: optimized shells
-          # ----------------------------
           cpu-opt = pkgs.mkShell {
-            buildInputs = [ pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just pyEnvOpt ];
+            buildInputs = [ pkgs.ffmpeg
+                            pkgs.pkgconf
+                            pkgs.libvpx
+                            pkgs.just pyEnvOpt ];
             shellHook = ''
               ${loadDotenv}
               ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
@@ -194,10 +245,16 @@ PY
 
           gpu-opt = pkgs.mkShell {
             packages = with pkgs; [
-              ffmpeg pkgconf libvpx just
-              cuda.cudatoolkit cuda.cudnn cuda.nccl
+              ffmpeg
+              pkgconf
+              libvpx
+              just
+              cuda.cudatoolkit
+              cuda.cudnn cuda.nccl
               pyEnvOpt
-              git curl wget
+              git
+              curl
+              wget
             ];
             shellHook = ''
               ${loadDotenv}
@@ -235,15 +292,23 @@ PY
           cuda = pkgs.cudaPackages_12_8;
 
           pyEnvGeneric = pkgs.python3.withPackages (ps: [
-            ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
+            ps."torch-bin"
+            ps."torchvision-bin"
+            ps."torchaudio-bin"
             ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; })
-            ps.pillow ps.websockets ps."prometheus-client" ps.av
+            ps.pillow
+            ps.websockets
+            ps."prometheus-client"
+            ps.av
             pkgs.python3Packages.pylibsrtp
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
-            ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
-            # MosaicML Streaming + deps (baked into Docker envs)
             pkgs.python3Packages.streaming
+            ps.numpy
+            ps.scipy
+            ps.requests
+            ps.setuptools
+            ps.wheel
             ps.zstandard
             ps.xxhash
             ps.tqdm
@@ -277,9 +342,15 @@ PY
             name = "neko-agent:cuda12.8-generic";
             created = "now";
             copyToRoot = mkRoot [
-              runnerGeneric pyEnvGeneric
-              cuda.cudatoolkit cuda.cudnn cuda.nccl
-              pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
+              runnerGeneric
+              pyEnvGeneric
+              cuda.cudatoolkit
+              cuda.cudnn
+              cuda.nccl
+              pkgs.ffmpeg
+              pkgs.libvpx
+              pkgs.pkgconf
+              pkgs.just
               pkgs.bashInteractive
             ];
             config = {
@@ -299,9 +370,14 @@ PY
             name = "neko-agent:cuda12.8-sm86-v3";
             created = "now";
             copyToRoot = mkRoot [
-              runnerOpt pyEnvOpt
-              cuda.cudatoolkit cuda.cudnn cuda.nccl
-              pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
+              runnerOpt
+              pyEnvOpt
+              cuda.cudatoolkit
+              cuda.cudnn cuda.nccl
+              pkgs.ffmpeg
+              pkgs.libvpx
+              pkgs.pkgconf
+              pkgs.just
               pkgs.bashInteractive
               (pkgs.writeShellScriptBin "neko-znver2-env" "source ${pkgs.nekoZnver2Env}; exec \"$@\"")
             ];

@@ -19,6 +19,7 @@
               (import ./overlays/pylibsrtp.nix)
               (import ./overlays/aioice.nix)
               (import ./overlays/aiortc.nix)
+              (import ./overlays/streaming.nix)
               (import ./overlays/znver2-flags.nix)   # provides pkgs.nekoZnver2Env
               ml-pkgs.overlays.torch-family
             ];
@@ -55,6 +56,11 @@
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
             ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
+            # --- MosaicML Streaming and common runtime deps ---
+            pkgs.python3Packages.streaming
+            ps.zstandard
+            ps.xxhash
+            ps.tqdm
           ]);
 
           # Swap to from-source PyTorch here if/when you want to build locally.
@@ -76,11 +82,16 @@
               pkgs.python3Packages.aiortc
               (pkgs.python3.withPackages (ps: with ps; [
                 transformers torch torchvision pillow accelerate websockets prometheus-client av
+                # MosaicML Streaming + deps
+                # streaming
+                zstandard xxhash tqdm
               ]))
               pkgs.nodejs_20 pkgs.claude-code pkgs.nodePackages.npm
             ];
             shellHook = ''
               ${loadDotenv}
+              # Quick sanity check so users see it's present
+              python -c "import importlib,sys; m='streaming'; print(f'[{m}]', 'OK' if importlib.util.find_spec(m) else 'MISSING')" || true
               export NPM_CONFIG_PREFIX=$PWD/.npm-global
               export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
@@ -100,12 +111,16 @@
                 ps.websockets ps."prometheus-client" ps.av
                 pkgs.python3Packages.pylibsrtp pkgs.python3Packages.aioice pkgs.python3Packages.aiortc
                 ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
+                # MosaicML Streaming + deps
+                # ps.streaming
+                ps.zstandard ps.xxhash ps.tqdm
               ]))
               nodejs_20 claude-code nodePackages.npm git curl wget
             ];
             shellHook = ''
               ${loadDotenv}
               ${cudaEnv}
+              python -c "import importlib,sys; m='streaming'; print(f'[{m}]', 'OK' if importlib.util.find_spec(m) else 'MISSING')" || true
               python - <<'PY'
 try:
     import torch
@@ -212,6 +227,7 @@ PY
               (import ./overlays/pylibsrtp.nix)
               (import ./overlays/aioice.nix)
               (import ./overlays/aiortc.nix)
+              (import ./overlays/streaming.nix)
               (import ./overlays/znver2-flags.nix)
               ml-pkgs.overlays.torch-family
             ];
@@ -226,6 +242,11 @@ PY
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
             ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
+            # MosaicML Streaming + deps (baked into Docker envs)
+            pkgs.python3Packages.streaming
+            ps.zstandard
+            ps.xxhash
+            ps.tqdm
           ]);
 
           pyEnvOpt = pyEnvGeneric; # flip to from-source if desired

@@ -116,6 +116,9 @@
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+              fi
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/claude" ]; then
+                echo "Installing Anthropic Claude CLI..."
                 npm install -g @anthropic-ai/claude-code
               fi
             '';
@@ -176,6 +179,9 @@ PY
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+              fi
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/claude" ]; then
+                echo "Installing Anthropic Claude CLI..."
                 npm install -g @anthropic-ai/claude-code
               fi
             '';
@@ -224,6 +230,9 @@ PY
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
+              fi
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/claude" ]; then
+                echo "Installing Anthropic Claude CLI..."
                 npm install -g @anthropic-ai/claude-code
               fi
             '';

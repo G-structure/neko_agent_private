@@ -3,7 +3,7 @@ name = "neko-agent"
 version = "0.1.0"
 description = "A webrtc agent to control neko"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
     "transformers>=4.35",
@@ -22,7 +22,7 @@ dev = ["pytest>=7.0", "black>=24.0", "ruff>=0.0"]
 docs = ["sphinx>=7.0"]
 
 [project.scripts]
-agent = "agent:main" # Expose agent.py’s main() as the `agent` CLI command
+agent = "agent:cli" # Expose agent.py’s CLI wrapper as the `agent` command
 
 [build-system]
 requires = ["uv>=0.8", "setuptools>=68", "wheel"]
@@ -122,7 +122,7 @@ convention = "pep257"
 known-first-party = ["agent"] # ensure correct import grouping for your module
 
 [tool.ruff.per-file-target-version]
-"scripts/*.py" = "py312" # scripts can use slightly older syntax if needed
+"scripts/*.py" = "py313"
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents" # no parent hops; siblings OK

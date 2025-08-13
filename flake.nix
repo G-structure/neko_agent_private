@@ -39,7 +39,7 @@
               pkgs.python3Packages.aiortc
 
               # Python AI and utility packages
-              (pkgs.python3.withPackages (ps: with ps; [
+              (pkgs.python13.withPackages (ps: with ps; [
                 transformers
                 torch
                 torchvision
@@ -53,11 +53,20 @@
               # Node.js runtime and Claude Code CLI
               pkgs.nodejs_20
               pkgs.claude-code
+              pkgs.nodePackages.npm
             ];
 
             shellHook = ''
               if [ -f .env ]; then
                 set -a; source .env; set +a
+              fi
+
+              export NPM_CONFIG_PREFIX=$PWD/.npm-global
+              export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
+
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
+                echo "Installing OpenAI Codex CLI..."
+                npm install -g @openai/codex
               fi
             '';
           };
@@ -106,6 +115,7 @@
               # Node.js runtime and Claude Code CLI
               nodejs_20
               claude-code
+              nodePackages.npm
 
               # Additional utilities
               git
@@ -119,10 +129,14 @@
                 set -a; source .env; set +a
               fi
 
+              # Set up npm for codex
+              export NPM_CONFIG_PREFIX=$PWD/.npm-global
+              export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
+
               # Set CUDA environment variables
               export CUDA_HOME=${pkgs.cudaPackages_12_8.cudatoolkit}
               export CUDA_PATH=$CUDA_HOME
-              export PATH=$CUDA_HOME/bin:${pkgs.claude-code}/bin:${pkgs.nodejs_20}/bin:$PATH
+              export PATH=$CUDA_HOME/bin:${pkgs.claude-code}/bin:${pkgs.nodejs_20}/bin:$NPM_CONFIG_PREFIX/bin:$PATH
               # Only add CUDA + cuDNN libs; rely on host libcuda from system/driver
               export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${pkgs.cudaPackages_12_8.cudnn}/lib:$LD_LIBRARY_PATH
               export NVIDIA_VISIBLE_DEVICES=all
@@ -154,6 +168,12 @@ try:
 except Exception as e:
     print(f"websockets import failed: {e}")
 PY
+
+              # Install codex if not present
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
+                echo "Installing OpenAI Codex CLI..."
+                npm install -g @openai/codex
+              fi
             '';
           };
 
@@ -164,15 +184,19 @@ PY
               pkgs.docker
               pkgs.docker-buildx
               pkgs.docker-compose
-              
+
               # Utilities
               pkgs.curl
               pkgs.jq
-              
+
+              # Node.js and npm for codex
+              pkgs.nodejs_20
+              pkgs.nodePackages.npm
+
               # Neko services management script
               (pkgs.writeShellScriptBin "neko-services" ''
                 COMPOSE_FILE="${./docker-compose.yml}"
-                
+
                 # Ensure Colima is running
                 ensure_colima() {
                   if ! ${pkgs.colima}/bin/colima status >/dev/null 2>&1; then
@@ -182,7 +206,7 @@ PY
                   fi
                   export DOCKER_HOST="unix://$(readlink -f ~/.colima/default/docker.sock)"
                 }
-                
+
                 case "$1" in
                   up)
                     echo "Starting Neko browser service..."
@@ -265,9 +289,19 @@ PY
               echo "  neko-services status - Check status"
               echo ""
               echo "Neko will be available at: http://localhost:8080"
-              
+
               # Set Docker host for Colima
               export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
+
+              # Set up npm for codex
+              export NPM_CONFIG_PREFIX=$PWD/.npm-global
+              export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
+
+              # Install codex if not present
+              if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
+                echo "Installing OpenAI Codex CLI..."
+                npm install -g @openai/codex
+              fi
             '';
           };
         }

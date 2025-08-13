@@ -27,6 +27,8 @@ but this file should be considered the new canonical production agent.
 
 """
 
+from __future__ import annotations
+
 # --- stdlib
 import os
 import sys
@@ -46,6 +48,7 @@ import multiprocessing
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Set
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 # --- third-party
 import torch
@@ -423,7 +426,17 @@ class Signaler:
         while not self._closed.is_set():
             try:
                 self.ws = await websockets.connect(self.url, **self.wsopts)
-                logger.info("WebSocket connected: %s", self.url)
+                # Mask sensitive tokens in the URL when logging
+                try:
+                    parsed = urlparse(self.url)
+                    qs = parse_qs(parsed.query)
+                    if "token" in qs:
+                        qs["token"] = ["***"]
+                    safe_q = urlencode(qs, doseq=True)
+                    safe_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, safe_q, parsed.fragment))
+                except Exception:
+                    safe_url = parsed.netloc if 'parsed' in locals() else "(masked)"
+                logger.info("WebSocket connected: %s", safe_url)
                 self._tasks.add(asyncio.create_task(self._read_loop(), name="ws-read"))
                 self._tasks.add(asyncio.create_task(self._send_loop(), name="ws-send"))
                 self._closed.clear()
@@ -469,8 +482,12 @@ class Signaler:
                 try:
                     await self.ws.send(json.dumps(msg))
                 except websockets.ConnectionClosed:
-                    logger.warning("Send failed: WS closed. Re-queue and exit send loop.")
-                    await self._sendq.put(msg)
+                    logger.warning("Send failed: WS closed. Dropping current message and exiting send loop.")
+                    # Avoid deadlock by not awaiting if queue is full; drop if necessary
+                    try:
+                        self._sendq.put_nowait(msg)
+                    except asyncio.QueueFull:
+                        logger.debug("Send queue full; dropping message after WS close")
                     break
         except asyncio.CancelledError:
             logger.info("WS send loop cancelled")
@@ -658,7 +675,7 @@ class NekoAgent:
         self.run_id = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
         self.pc: Optional[RTCPeerConnection] = None
         self.shutdown = asyncio.Event()
-        self.loop = asyncio.get_event_loop()
+        # Avoid storing event loop; acquire where needed
         self.is_lite = False
         self._tg: Optional[asyncio.TaskGroup] = None
         self._current_inference_task: Optional[asyncio.Future] = None
@@ -711,6 +728,7 @@ class NekoAgent:
 
                 # Now start consumers and main loop
                 try:
+                    # Use TaskGroup (Python 3.11+; optimized for 3.13)
                     async with asyncio.TaskGroup() as tg:
                         self._tg = tg
                         tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
@@ -848,7 +866,8 @@ class NekoAgent:
                            self.pc.connectionState in ("connecting", "connected")):
                         try:
                             # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
-                            stats = await asyncio.wait_for(self.pc.getStats(), timeout=1.0)
+                            async with asyncio.timeout(1.0):
+                                stats = await self.pc.getStats()
                             keepalive_count += 1
                             logger.info("RTCP keepalive (ICE) #%d sent (got %d stats)",
                                       keepalive_count, len(stats) if stats else 0)
@@ -904,7 +923,8 @@ class NekoAgent:
                     while self.pc and self.pc.connectionState == "connected":
                         try:
                             # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
-                            stats = await asyncio.wait_for(self.pc.getStats(), timeout=1.0)
+                            async with asyncio.timeout(1.0):
+                                stats = await self.pc.getStats()
                             keepalive_count += 1
                             logger.info("RTCP keepalive #%d sent (got %d stats)",
                                       keepalive_count, len(stats) if stats else 0)
@@ -1214,7 +1234,8 @@ class NekoAgent:
             if not hasattr(self, '_model_executor'):
                 self._model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-inference")
             
-            future = self.loop.run_in_executor(
+            loop = asyncio.get_running_loop()
+            future = loop.run_in_executor(
                 self._model_executor, 
                 lambda: self.model.generate(**inputs, max_new_tokens=128)
             )
@@ -1227,7 +1248,8 @@ class NekoAgent:
 
             try:
                 with inference_latency.time():
-                    gen = await asyncio.wait_for(future, timeout=120.0)
+                    async with asyncio.timeout(120.0):
+                        gen = await future
 
                 # Log successful completion
                 inference_end_time = time.time()
@@ -1293,10 +1315,12 @@ class NekoAgent:
         if act and CLICK_SAVE_PATH:
             with contextlib.suppress(Exception):
                 marked = draw_action_markers(original_img, act, step)
-                ts = asyncio.get_event_loop().time()
+                ts = time.monotonic()
                 fname = f"action_step_{step:03d}_{ts:.3f}_{act.get('action','unknown')}.png"
                 path = os.path.join(CLICK_SAVE_PATH, fname) if os.path.isdir(CLICK_SAVE_PATH) else f"{CLICK_SAVE_PATH}_{fname}"
-                os.makedirs(os.path.dirname(path), exist_ok=True)
+                dirpath = os.path.dirname(path)
+                if dirpath:
+                    os.makedirs(dirpath, exist_ok=True)
                 save_atomic(marked, path)
                 logger.info("Saved action frame: %s", path)
 
@@ -1468,6 +1492,15 @@ class NekoAgent:
         try:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
+            # Cancel any running tasks created in run()
+            try:
+                for t in list(self._tasks):
+                    if not t.done():
+                        t.cancel()
+                if self._tasks:
+                    await asyncio.gather(*self._tasks, return_exceptions=True)
+            finally:
+                self._tasks.clear()
 
             # Shutdown model executor thread pool
             if hasattr(self, '_model_executor'):
@@ -1500,21 +1533,33 @@ class NekoAgent:
                 except Exception:
                     pass
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(pc.close(), timeout=5)
+                    try:
+                        async with asyncio.timeout(5):
+                            await pc.close()
+                    except asyncio.TimeoutError:
+                        pass
                 self.pc = None
 
             # Stop frame source
             fs = getattr(self, "frame_source", None)
             if fs:
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(fs.stop(), timeout=3)
+                    try:
+                        async with asyncio.timeout(3):
+                            await fs.stop()
+                    except asyncio.TimeoutError:
+                        pass
                 self.frame_source = None
 
             # Close WS last
             sig = getattr(self, "signaler", None)
             if sig:
                 with contextlib.suppress(Exception):
-                    await asyncio.wait_for(sig.close(), timeout=5)
+                    try:
+                        async with asyncio.timeout(5):
+                            await sig.close()
+                    except asyncio.TimeoutError:
+                        pass
         finally:
             self._cleaning = False
 
@@ -1599,7 +1644,8 @@ async def main() -> None:
             host = base.split("://",1)[-1].rstrip("/")
             scheme = "wss" if base.startswith("https") else "ws"
             ws_url = f"{scheme}://{host}/api/ws?token={tok}"
-            print(f"[INFO] REST login OK, WS={ws_url}", file=sys.stderr)
+            # Avoid printing sensitive token material
+            print(f"[INFO] REST login OK, WS host={host} path=/api/ws", file=sys.stderr)
         except Exception as e:
             print(f"REST login failed: {e}", file=sys.stderr); sys.exit(1)
     elif any((args.neko_url, args.username, args.password)):
@@ -1618,4 +1664,11 @@ async def main() -> None:
     await agent.run()
 
 if __name__ == "__main__":
+    asyncio.run(main())
+
+def cli() -> None:
+    """Synchronous console entrypoint wrapper for packaging.
+
+    Calls the async main() via asyncio.run().
+    """
     asyncio.run(main())

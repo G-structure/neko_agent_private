@@ -211,15 +211,59 @@ _NAV_SYSTEM = (
 # Small helpers
 # ----------------------
 def name_keysym(name: str) -> int:
+    """Convert a key name string to an X11 keysym integer code.
+
+    This function maps key names to their corresponding X11 keysym values. For
+    single character inputs, it first checks the KEYSYM dictionary directly,
+    then with the lowercase version, and finally falls back to the character's
+    ASCII value. For multi-character strings, it searches the KEYSYM dictionary
+    with the original name and a capitalized version as fallbacks.
+
+    :param name: The key name or character to convert. Can be a single character
+                 (e.g., 'a', 'A', ' ') or a multi-character key name 
+                 (e.g., 'Enter', 'Ctrl', 'F1').
+    :type name: str
+    :return: The X11 keysym integer code. Returns 0 if no mapping is found
+             for multi-character names.
+    :rtype: int
+    """
     if len(name) == 1:
         return KEYSYM.get(name, KEYSYM.get(name.lower(), ord(name)))
     return KEYSYM.get(name, KEYSYM.get(name.capitalize(), 0))
 
 def clamp_xy(x:int,y:int,size:Tuple[int,int]) -> Tuple[int,int]:
+    """Clamp x,y coordinates to stay within screen boundaries.
+
+    This function ensures that the provided coordinates remain within valid
+    screen bounds. The coordinates are clamped to the range [0, width-1] for
+    x and [0, height-1] for y, preventing out-of-bounds mouse/click operations.
+
+    :param x: The x coordinate to clamp.
+    :type x: int
+    :param y: The y coordinate to clamp.
+    :type y: int
+    :param size: A tuple containing (width, height) of the screen bounds.
+    :type size: Tuple[int, int]
+    :return: A tuple of clamped (x, y) coordinates within the valid bounds.
+    :rtype: Tuple[int, int]
+    """
     w,h = size
     return max(0,min(x,w-1)), max(0,min(y,h-1))
 
 def resize_and_validate_image(image: Image.Image) -> Image.Image:
+    """Resize image if it exceeds maximum dimensions while preserving aspect ratio.
+
+    This function checks if the image's longest edge exceeds ``SIZE_LONGEST_EDGE``
+    and resizes it proportionally if needed. The resizing uses Lanczos resampling
+    for high-quality downscaling. The resize operation is timed and logged to
+    Prometheus metrics for monitoring performance.
+
+    :param image: The PIL Image to resize and validate.
+    :type image: Image.Image
+    :return: The original image if within size limits, or a resized copy if the
+             longest edge exceeded ``SIZE_LONGEST_EDGE``.
+    :rtype: Image.Image
+    """
     ow,oh = image.size
     me = max(ow,oh)
     if me > SIZE_LONGEST_EDGE:
@@ -232,6 +276,23 @@ def resize_and_validate_image(image: Image.Image) -> Image.Image:
     return image
 
 def save_atomic(img: Image.Image, path: str) -> None:
+    """Atomically save an image to disk using a temporary file and rename.
+
+    This function provides atomic file writes by first writing to a temporary
+    file in the same directory as the target, then atomically renaming it to
+    the final path. This prevents partial writes from being visible and ensures
+    the file is either fully written or not present at all. The operation
+    includes proper fsync calls to ensure data is written to disk.
+
+    :param img: The PIL Image to save.
+    :type img: Image.Image
+    :param path: The destination file path where the image should be saved.
+    :type path: str
+    :raises Exception: If the atomic save operation fails, after cleaning up
+                       any temporary files.
+    :return: None
+    :rtype: None
+    """
     target_dir = os.path.dirname(path) or os.getcwd()
     with tempfile.NamedTemporaryFile(
         mode="wb",
@@ -258,14 +319,33 @@ def save_atomic(img: Image.Image, path: str) -> None:
             os.unlink(tmp_path)
         raise
 
-# ----------------------
-# Image conversion — robust fallback
-# ----------------------
+
 def frame_to_pil_image(frame: Any) -> Image.Image:
-    """
-    Convert an av.VideoFrame to a PIL Image robustly.
-    Prefer .to_image(); if it fails (common with lossy VP8/9), fall back to
-    .to_ndarray('rgb24') + Image.fromarray.
+    """Convert a video frame object into a PIL Image, with robustness.
+
+    This function attempts to convert a given video frame (expected to be an
+    ``av.VideoFrame`` or similar object) into a `PIL.Image.Image` instance.
+    It prioritizes the ``.to_image()`` method for efficiency. If ``.to_image()``
+    fails, which can occur with certain lossy video codecs (e.g., VP8/VP9) or
+    corrupted frames, it falls back to converting the frame to an RGB NumPy array
+    using ``.to_ndarray('rgb24')`` and then creating a PIL Image from that array.
+
+    The function includes validation steps to ensure the resulting image has valid
+    dimensions (width and height greater than 0) at both conversion stages.
+
+    If ``FRAME_SAVE_PATH`` is configured, the resulting image is atomically saved
+    to the specified path.
+
+    :param frame: The video frame object to convert. Expected to be an
+                  `av.VideoFrame` or an object with compatible `to_image()` or
+                  `to_ndarray()` methods.
+    :type frame: Any
+    :raises ValueError: If the converted image (either via ``to_image()`` or
+                        ``to_ndarray()``) results in invalid dimensions (<= 0).
+    :raises RuntimeError: If both ``.to_image()`` and ``.to_ndarray()`` methods
+                          fail to produce a valid image from the frame.
+    :return: A PIL Image (in RGB format) representation of the video frame.
+    :rtype: Image.Image
     """
     try:
         img = frame.to_image()  # uses Pillow internally
@@ -291,6 +371,23 @@ def frame_to_pil_image(frame: Any) -> Image.Image:
     return rgb
 
 def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> Image.Image:
+    """Draw visual markers on an image to indicate performed actions.
+
+    This function creates a visual overlay on the provided image showing where
+    an action was performed (if applicable) and adds a text label indicating
+    the step number, action type, and value. Position-based actions get a red
+    crosshair marker drawn at the action coordinates.
+
+    :param img: The source image to annotate with action markers.
+    :type img: Image.Image
+    :param action: Dictionary containing action details with keys 'action',
+                   'position', and 'value'.
+    :type action: Dict[str, Any]
+    :param step: The step number for labeling the action.
+    :type step: int
+    :return: A copy of the input image with action markers and labels drawn.
+    :rtype: Image.Image
+    """
     out = img.copy()
     d = ImageDraw.Draw(out)
     action_type = action.get("action","UNKNOWN")
@@ -326,6 +423,22 @@ def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> 
 # Parsing LLM actions
 # ----------------------
 def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[str,Any]]:
+    """Parse and validate LLM output text into a structured action dictionary.
+
+    This function attempts to parse LLM output text as JSON or Python literal,
+    validates the structure against the expected schema, and ensures the action
+    type is whitelisted for the specified navigation mode. It handles both
+    single actions and arrays of actions (using the first one).
+
+    :param output_text: The raw output text from the LLM to parse.
+    :type output_text: str
+    :param nav_mode: The navigation mode ('web' or 'phone') which determines
+                     the allowed action types. Defaults to 'web'.
+    :type nav_mode: str
+    :return: A validated action dictionary with required keys 'action', 'value',
+             and 'position', or None if parsing/validation fails.
+    :rtype: Optional[Dict[str, Any]]
+    """
     try:
         act = json.loads(output_text)
     except json.JSONDecodeError:
@@ -359,34 +472,91 @@ def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[st
 # Event bus + WS Signaler
 # ----------------------
 class LatestOnly:
+    """A simple async container that holds only the latest value set.
+
+    This class provides a mechanism to await new values while discarding
+    older values. Only the most recent value is kept, making it useful
+    for scenarios where only the latest data is relevant.
+    """
+
     def __init__(self):
+        """Initialize the LatestOnly container with no value set."""
         self._val = None
         self._event = asyncio.Event()
+
     def set(self, v):
+        """Set a new value and notify any waiting consumers.
+
+        :param v: The new value to store.
+        :type v: Any
+        :return: None
+        :rtype: None
+        """
         self._val = v
         self._event.set()
+
     async def get(self):
+        """Wait for and return the latest value, then clear the event.
+
+        :return: The most recently set value.
+        :rtype: Any
+        """
         await self._event.wait()
         self._event.clear()
         return self._val
 
 class Broker:
+    """Message broker for routing WebSocket events to topic-based queues.
+
+    This class manages the distribution of incoming messages to appropriate
+    topic queues based on event types. It supports both queueing and latest-only
+    delivery patterns for different types of messages.
+    """
+
     def __init__(self):
+        """Initialize the broker with empty topic collections."""
         self.queues: Dict[str, asyncio.Queue] = {}
         self.latest: Dict[str, LatestOnly] = {}
         self.waiters: Dict[str, asyncio.Future] = {}
 
     def topic_queue(self, topic: str, maxsize: int = 512) -> asyncio.Queue:
+        """Get or create a queue for the specified topic.
+
+        :param topic: The topic name for the queue.
+        :type topic: str
+        :param maxsize: Maximum queue size. Defaults to 512.
+        :type maxsize: int
+        :return: The asyncio Queue for the topic.
+        :rtype: asyncio.Queue
+        """
         if topic not in self.queues:
             self.queues[topic] = asyncio.Queue(maxsize=maxsize)
         return self.queues[topic]
 
     def topic_latest(self, topic: str) -> LatestOnly:
+        """Get or create a LatestOnly container for the specified topic.
+
+        :param topic: The topic name for the container.
+        :type topic: str
+        :return: The LatestOnly container for the topic.
+        :rtype: LatestOnly
+        """
         if topic not in self.latest:
             self.latest[topic] = LatestOnly()
         return self.latest[topic]
 
     def publish(self, msg: Dict[str, Any]) -> None:
+        """Route an incoming message to the appropriate topic queue or container.
+
+        Messages are routed based on their 'event' field prefix. Special handling
+        is provided for reply messages, signal events, system events, chat events,
+        and send channel events.
+
+        :param msg: The message dictionary to route, expected to have an 'event' key.
+        :type msg: Dict[str, Any]
+        :return: None
+        :rtype: None
+        """
         ev = msg.get("event","")
         if (rid := msg.get("reply_to")) and (fut := self.waiters.pop(rid, None)):
             if not fut.done():
@@ -412,7 +582,21 @@ class Broker:
             self.topic_queue("misc").put_nowait(msg)
 
 class Signaler:
+    """WebSocket client for handling signaling and messaging with automatic reconnection.
+
+    This class manages a WebSocket connection with built-in reconnection logic,
+    message routing through a Broker, and separate read/send loops for handling
+    bidirectional communication.
+    """
+
     def __init__(self, url: str, **wsopts):
+        """Initialize the WebSocket signaler.
+
+        :param url: The WebSocket URL to connect to.
+        :type url: str
+        :param wsopts: Additional WebSocket options to pass to websockets.connect().
+        :type wsopts: Any
+        """
         self.url = url
         self.wsopts = dict(
             ping_interval=30,
@@ -428,6 +612,15 @@ class Signaler:
         self._closed = asyncio.Event()
 
     async def connect_with_backoff(self):
+        """Establish WebSocket connection with exponential backoff retry.
+
+        This method attempts to connect to the WebSocket URL with increasing
+        delays between retry attempts. Once connected, it starts the read and
+        send loops as background tasks.
+
+        :return: Self for method chaining.
+        :rtype: Signaler
+        """
         backoff = 1
         while not self._closed.is_set():
             try:
@@ -454,6 +647,14 @@ class Signaler:
                 backoff = min(backoff * 2, 30)
 
     async def close(self):
+        """Close the WebSocket connection and clean up resources.
+
+        This method cancels all running tasks, closes the WebSocket connection,
+        and waits for proper cleanup.
+
+        :return: None
+        :rtype: None
+        """
         self._closed.set()
         for t in list(self._tasks):
             if not t.done():
@@ -470,6 +671,15 @@ class Signaler:
                 self.ws = None
 
     async def _read_loop(self):
+        """Background task that reads messages from WebSocket and routes them.
+
+        This coroutine continuously reads messages from the WebSocket connection
+        and forwards them to the broker for routing to appropriate topic queues.
+        It handles connection closure and cancellation gracefully.
+
+        :return: None
+        :rtype: None
+        """
         try:
             async for raw in self.ws:
                 try:
@@ -486,6 +696,15 @@ class Signaler:
             self._closed.set()
 
     async def _send_loop(self):
+        """Background task that sends queued messages to the WebSocket.
+
+        This coroutine continuously processes messages from the send queue and
+        transmits them over the WebSocket connection. It handles connection
+        closure and cancellation gracefully.
+
+        :return: None
+        :rtype: None
+        """
         try:
             while not self._closed.is_set():
                 msg = await self._sendq.get()
@@ -500,21 +719,64 @@ class Signaler:
             self._closed.set()
 
     async def send(self, msg: Dict[str, Any]) -> None:
+        """Queue a message for sending over the WebSocket.
+
+        :param msg: The message dictionary to send.
+        :type msg: Dict[str, Any]
+        :return: None
+        :rtype: None
+        """
         await self._sendq.put(msg)
 
 # ----------------------
 # Frame Sources
 # ----------------------
 class FrameSource(ABC):
+    """Abstract base class for video frame sources.
+
+    This class defines the interface that all frame source implementations
+    must follow, providing methods to start, stop, and retrieve frames.
+    """
+
     @abstractmethod
-    async def start(self, *args: Any) -> None: ...
+    async def start(self, *args: Any) -> None:
+        """Start the frame source with the provided arguments.
+
+        :param args: Implementation-specific arguments needed to start.
+        :type args: Any
+        :return: None
+        :rtype: None
+        """
+        ...
+
     @abstractmethod
-    async def stop(self) -> None: ...
+    async def stop(self) -> None:
+        """Stop the frame source and clean up resources.
+
+        :return: None
+        :rtype: None
+        """
+        ...
+
     @abstractmethod
-    async def get(self) -> Optional[Image.Image]: ...
+    async def get(self) -> Optional[Image.Image]:
+        """Retrieve the current frame image.
+
+        :return: The current frame as a PIL Image, or None if unavailable.
+        :rtype: Optional[Image.Image]
+        """
+        ...
 
 class WebRTCFrameSource(FrameSource):
+    """Frame source that receives video frames from a WebRTC VideoStreamTrack.
+
+    This implementation reads frames from an aiortc VideoStreamTrack in a
+    background task, converting them to PIL Images and making them available
+    for retrieval. It includes frame filtering and error handling.
+    """
+
     def __init__(self) -> None:
+        """Initialize the WebRTC frame source."""
         self.image: Optional[Image.Image] = None
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
@@ -522,6 +784,14 @@ class WebRTCFrameSource(FrameSource):
         self._running = False
 
     async def start(self, *args: Any) -> None:
+        """Start reading frames from a VideoStreamTrack.
+
+        :param args: Must contain a VideoStreamTrack as the first argument.
+        :type args: Any
+        :raises ValueError: If no VideoStreamTrack is provided.
+        :return: None
+        :rtype: None
+        """
         if not args:
             raise ValueError("WebRTCFrameSource.start(): need VideoStreamTrack")
         track = args[0]
@@ -530,6 +800,11 @@ class WebRTCFrameSource(FrameSource):
         self.task = asyncio.create_task(self._reader(track))
 
     async def stop(self) -> None:
+        """Stop the frame reader and clean up resources.
+
+        :return: None
+        :rtype: None
+        """
         self._running = False
         if self.task and not self.task.done():
             self.task.cancel()
@@ -541,6 +816,17 @@ class WebRTCFrameSource(FrameSource):
             self.first_frame.clear()
 
     async def _reader(self, track: VideoStreamTrack) -> None:
+        """Background task that reads frames from the VideoStreamTrack.
+
+        This method continuously receives frames from the provided track,
+        processes them into PIL Images, and stores the latest frame for
+        retrieval. It includes frame filtering and error handling.
+
+        :param track: The WebRTC video track to read from.
+        :type track: VideoStreamTrack
+        :return: None
+        :rtype: None
+        """
         frame_count = 0
         skip_initial = NEKO_SKIP_INITIAL_FRAMES
         last_warn = 0.0  # throttle warning spam
@@ -577,11 +863,28 @@ class WebRTCFrameSource(FrameSource):
             logger.error("Frame reader stopped: %s", e)
 
     async def get(self) -> Optional[Image.Image]:
+        """Get the current frame image.
+
+        :return: A copy of the current frame, or None if no frame available.
+        :rtype: Optional[Image.Image]
+        """
         async with self.lock:
             return self.image.copy() if self.image else None
 
 class LiteFrameSource(FrameSource):
+    """Frame source that receives video frames via WebSocket messages.
+
+    This implementation receives base64-encoded video frames through WebSocket
+    messages in 'lite mode', decoding them into PIL Images. This is an
+    alternative to WebRTC when real-time media transport is not available.
+    """
+
     def __init__(self, signaler: Signaler) -> None:
+        """Initialize the lite frame source.
+
+        :param signaler: The WebSocket signaler to receive frames from.
+        :type signaler: Signaler
+        """
         self.signaler = signaler
         self.image: Optional[Image.Image] = None
         self.first_frame = asyncio.Event()
@@ -590,12 +893,24 @@ class LiteFrameSource(FrameSource):
         self._running = False
 
     async def start(self, *args: Any) -> None:
+        """Start receiving frames from WebSocket messages.
+
+        :param args: Unused for this implementation.
+        :type args: Any
+        :return: None
+        :rtype: None
+        """
         if self._task:
             await self.stop()
         self._running = True
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
+        """Stop receiving frames and clean up resources.
+
+        :return: None
+        :rtype: None
+        """
         self._running = False
         if self._task:
             self._task.cancel()
@@ -607,6 +922,15 @@ class LiteFrameSource(FrameSource):
             self.first_frame.clear()
 
     async def _run(self) -> None:
+        """Background task that processes incoming video messages.
+
+        This method continuously listens for 'signal/video' messages from the
+        broker, decodes the base64-encoded frame data, and stores the resulting
+        PIL Images for retrieval.
+
+        :return: None
+        :rtype: None
+        """
         ch = self.signaler.broker.topic_latest("video")
         try:
             while self._running and not self.signaler._closed.is_set():
@@ -636,6 +960,16 @@ class LiteFrameSource(FrameSource):
             logger.warning("LiteFrameSource consumer exiting: %s", e)
 
     def _decode_frame_base64(self, data: str) -> Optional[Image.Image]:
+        """Decode a base64-encoded image string into a PIL Image.
+
+        This method validates the base64 data, checks for common image formats
+        (PNG, JPEG), verifies the image integrity, and handles EXIF orientation.
+
+        :param data: Base64-encoded image data string.
+        :type data: str
+        :return: The decoded PIL Image in RGB format, or None if decoding fails.
+        :rtype: Optional[Image.Image]
+        """
         try:
             img_bytes = base64.b64decode(data, validate=True)
             if not (img_bytes.startswith(b"\x89PNG") or img_bytes.startswith(b"\xff\xd8\xff")):
@@ -656,6 +990,12 @@ class LiteFrameSource(FrameSource):
             return None
 
     async def get(self) -> Optional[Image.Image]:
+        """Get the current frame image.
+
+        :return: A copy of the current frame, or None if no frame available
+                 or signaler is closed.
+        :rtype: Optional[Image.Image]
+        """
         async with self._lock:
             if self.signaler._closed.is_set():
                 return None
@@ -666,6 +1006,14 @@ class LiteFrameSource(FrameSource):
 # Agent
 # ----------------------
 class NekoAgent:
+    """Main agent class that orchestrates WebRTC signaling and AI-driven navigation.
+
+    This agent connects to a Neko WebRTC server, receives video frames, processes
+    them with an AI model (ShowUI-2B) to determine navigation actions, and
+    executes those actions on the remote screen. It supports both offline 
+    (single-task) and online (multi-task via chat) operation modes.
+    """
+
     def __init__(
         self,
         model,
@@ -679,6 +1027,29 @@ class NekoAgent:
         audio: bool = AUDIO_DEFAULT,
         online: bool = False,
     ):
+        """Initialize the Neko agent.
+
+        :param model: The AI model for processing images and generating actions.
+        :type model: Qwen2VLForConditionalGeneration
+        :param processor: The processor for preparing model inputs.
+        :type processor: AutoProcessor
+        :param ws_url: WebSocket URL for connecting to the Neko server.
+        :type ws_url: str
+        :param nav_task: Initial navigation task description.
+        :type nav_task: str
+        :param nav_mode: Navigation mode ('web' or 'phone').
+        :type nav_mode: str
+        :param max_steps: Maximum navigation steps per task.
+        :type max_steps: int
+        :param refinement_steps: Number of refinement iterations for actions.
+        :type refinement_steps: int
+        :param metrics_port: Port for Prometheus metrics server.
+        :type metrics_port: int
+        :param audio: Whether to enable audio streaming.
+        :type audio: bool
+        :param online: Whether to run in online mode (multi-task via chat).
+        :type online: bool
+        """
         self.signaler = Signaler(ws_url)
         self.frame_source: Optional[FrameSource] = None
         # In online mode the agent should start without a task and
@@ -728,6 +1099,15 @@ class NekoAgent:
             self._metrics_server, self._metrics_thread = None, None
 
     async def run(self) -> None:
+        """Main execution loop that handles connection, reconnection, and task processing.
+
+        This method establishes the WebSocket connection, sets up media handling,
+        and runs the navigation loop. It includes automatic reconnection logic
+        and proper cleanup on shutdown.
+
+        :return: None
+        :rtype: None
+        """
         loop = asyncio.get_running_loop()
 
         def signal_handler(signum, frame=None):
@@ -799,6 +1179,17 @@ class NekoAgent:
 
     # --- Media / Signaling
     async def _setup_media(self, offer_msg: Optional[Dict[str, Any]] = None) -> None:
+        """Set up WebRTC media connection or lite mode frame source.
+
+        This method handles both WebRTC peer connection setup (with SDP/ICE
+        negotiation) and lite mode initialization. It includes early ICE
+        candidate buffering to prevent race conditions during connection setup.
+
+        :param offer_msg: Optional WebRTC offer message. If None, waits for one.
+        :type offer_msg: Optional[Dict[str, Any]]
+        :return: None
+        :rtype: None
+        """
         # Early ICE buffering to avoid addIceCandidate-before-SRD race
         early_ice_payloads: List[Dict[str, Any]] = []
         ice_q = self.signaler.broker.topic_queue("ice")
@@ -953,6 +1344,14 @@ class NekoAgent:
                 logger.debug("Applying buffered ICE failed: %s", e)
 
     async def _consume_control_topic(self) -> None:
+        """Consume control topic messages for WebRTC signaling events.
+
+        This method processes control messages like signal/close which indicate
+        remote disconnection and trigger reconnection.
+
+        :return: None
+        :rtype: None
+        """
         q = self.signaler.broker.topic_queue("control")
         try:
             while not self.shutdown.is_set():
@@ -967,6 +1366,14 @@ class NekoAgent:
             return
 
     async def _consume_ice_topic(self) -> None:
+        """Consume ICE candidate messages and apply them to the peer connection.
+
+        This method processes incoming ICE candidates from the remote peer
+        and adds them to the local RTCPeerConnection for connectivity.
+
+        :return: None
+        :rtype: None
+        """
         q = self.signaler.broker.topic_queue("ice")
         try:
             while not self.shutdown.is_set():
@@ -983,6 +1390,15 @@ class NekoAgent:
             return
 
     async def _consume_video_lite_topic(self) -> None:
+        """Consume video topic messages in lite mode (WebSocket-based frames).
+
+        This method handles video frame messages when operating in lite mode,
+        where frames are sent as base64-encoded data over WebSocket instead
+        of through WebRTC media streams.
+
+        :return: None
+        :rtype: None
+        """
         ch = self.signaler.broker.topic_latest("video")
         try:
             while not self.shutdown.is_set():
@@ -995,6 +1411,15 @@ class NekoAgent:
 
     # --- System events
     async def _consume_system_topic(self) -> None:
+        """Consume system topic messages for server events and state updates.
+
+        This method processes various system messages including heartbeats,
+        initialization data, screen size changes, host control events,
+        and keyboard mapping updates.
+
+        :return: None
+        :rtype: None
+        """
         q = self.signaler.broker.topic_queue("system")
         try:
             while not self.shutdown.is_set():
@@ -1070,6 +1495,15 @@ class NekoAgent:
             logger.error("System consumer error: %s", e, exc_info=True)
 
     async def _consume_chat_topic(self) -> None:
+        """Consume chat topic messages for task updates in online mode.
+
+        This method processes chat messages and send channel messages,
+        looking for /task commands that provide new navigation instructions.
+        It filters out self-echo messages and handles task queueing.
+
+        :return: None
+        :rtype: None
+        """
         q = self.signaler.broker.topic_queue("chat")
         try:
             while not self.shutdown.is_set():
@@ -1146,9 +1580,15 @@ class NekoAgent:
         """Run navigation cycles. In online mode, wait for chat tasks.
 
         Behavior:
-        - Offline: run once with `self.nav_task`, then request shutdown.
+        - Offline: run once with ``self.nav_task``, then request shutdown.
         - Online: wait for a task from chat, run it, report progress to chat,
           then wait for the next task without exiting.
+
+        This method coordinates frame acquisition, AI model inference, action
+        execution, and task lifecycle management.
+
+        :return: None
+        :rtype: None
         """
         try:
             # Wait for the first frame, but not forever
@@ -1299,6 +1739,19 @@ class NekoAgent:
             return self._is_host
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
+        """Log periodic progress updates during model inference.
+
+        This background task logs inference progress every 2 seconds,
+        showing elapsed time and device information (GPU/CPU) for
+        monitoring long-running model operations.
+
+        :param start_time: Unix timestamp when inference started.
+        :type start_time: float
+        :param step: Current navigation step number for context.
+        :type step: int
+        :return: None
+        :rtype: None
+        """
         try:
             await asyncio.sleep(2.0)
             while True:
@@ -1311,6 +1764,21 @@ class NekoAgent:
             pass
 
     def _crop_image(self, image: Image.Image, click_xy: Tuple[float,float], crop_factor: float=0.5) -> Tuple[Image.Image, Tuple[int,int,int,int]]:
+        """Crop image around a click location for refinement.
+
+        This method crops the input image to focus on a specific region
+        around a click location, used for iterative refinement of click
+        coordinates by providing a zoomed-in view to the AI model.
+
+        :param image: The source image to crop.
+        :type image: Image.Image
+        :param click_xy: Normalized (x, y) coordinates of the click location.
+        :type click_xy: Tuple[float, float]
+        :param crop_factor: Factor determining crop size (0.5 = half image size).
+        :type crop_factor: float
+        :return: Tuple of (cropped image, bounding box coordinates).
+        :rtype: Tuple[Image.Image, Tuple[int, int, int, int]]
+        """
         width, height = image.size
         cw, ch = int(width*crop_factor), int(height*crop_factor)
         cx, cy = int(click_xy[0]*width), int(click_xy[1]*height)
@@ -1320,6 +1788,22 @@ class NekoAgent:
         return image.crop(box), box
 
     async def _navigate_once(self, img: Image.Image, history: List[Dict[str,Any]], step: int) -> Optional[Dict[str,Any]]:
+        """Perform one navigation step using AI model inference.
+
+        This method processes the current screen image with the AI model to
+        determine the next action. It supports iterative refinement for click
+        actions by cropping around the predicted location and re-inferring
+        for more precise coordinates.
+
+        :param img: The current screen image.
+        :type img: Image.Image
+        :param history: List of previously executed actions.
+        :type history: List[Dict[str, Any]]
+        :param step: Current step number.
+        :type step: int
+        :return: The predicted action dictionary, or None if inference fails.
+        :rtype: Optional[Dict[str, Any]]
+        """
         original_img = img
         current_img = img
         full_w, full_h = original_img.size
@@ -1425,6 +1909,19 @@ class NekoAgent:
         return act
 
     async def _execute_action(self, action: Dict[str,Any], size: Tuple[int,int]) -> None:
+        """Execute a predicted action on the remote screen.
+
+        This method translates high-level action dictionaries into low-level
+        control commands (mouse movements, clicks, keyboard input, etc.) and
+        sends them via the WebSocket connection.
+
+        :param action: Action dictionary with 'action', 'value', and 'position' keys.
+        :type action: Dict[str, Any]
+        :param size: Screen dimensions as (width, height).
+        :type size: Tuple[int, int]
+        :return: None
+        :rtype: None
+        """
         typ  = action.get("action")
         val  = action.get("value")
         pos  = action.get("position")
@@ -1549,6 +2046,16 @@ class NekoAgent:
 
     # --- ICE & Tracks
     async def _on_ice(self, cand: Optional[RTCIceCandidate]) -> None:
+        """Handle outgoing ICE candidates from the local peer connection.
+
+        This callback is triggered when the local RTCPeerConnection generates
+        ICE candidates that need to be sent to the remote peer via WebSocket.
+
+        :param cand: The ICE candidate to send, or None if gathering is complete.
+        :type cand: Optional[RTCIceCandidate]
+        :return: None
+        :rtype: None
+        """
         if not cand or not self.signaler.ws:
             return
         await self.signaler.send({
@@ -1561,11 +2068,33 @@ class NekoAgent:
         })
 
     async def _on_track(self, track: VideoStreamTrack) -> None:
+        """Handle incoming media tracks from the remote peer.
+
+        This callback is triggered when a new media track (video/audio) is
+        received from the remote peer. For video tracks, it starts the
+        WebRTC frame source to begin processing frames.
+
+        :param track: The received media track.
+        :type track: VideoStreamTrack
+        :return: None
+        :rtype: None
+        """
         logger.info("RTC: track=%s id=%s", track.kind, getattr(track, "id", "unknown"))
         if track.kind == "video" and isinstance(self.frame_source, WebRTCFrameSource):
             await self.frame_source.start(track)
 
     def _parse_remote_candidate(self, payload: Dict[str, Any]) -> Optional[RTCIceCandidate]:
+        """Parse an ICE candidate from WebSocket payload data.
+
+        This method converts ICE candidate information received via WebSocket
+        into an RTCIceCandidate object that can be added to the peer connection.
+        It handles various candidate string formats and extracts SDP metadata.
+
+        :param payload: WebSocket payload containing candidate information.
+        :type payload: Dict[str, Any]
+        :return: Parsed ICE candidate, or None if parsing fails.
+        :rtype: Optional[RTCIceCandidate]
+        """
         cand_str = (payload or {}).get("candidate")
         if not cand_str:
             return None
@@ -1581,6 +2110,15 @@ class NekoAgent:
 
     # --- Cleanup
     async def _cleanup(self) -> None:
+        """Clean up all resources and connections.
+
+        This method performs comprehensive cleanup including stopping frame
+        sources, closing WebRTC connections, shutting down executors, and
+        optionally terminating the process if non-daemon threads linger.
+
+        :return: None
+        :rtype: None
+        """
         if getattr(self, "_cleaning", False):
             return
         self._cleaning = True
@@ -1725,6 +2263,15 @@ class NekoAgent:
             logger.info("Cleanup complete; agent resources released.")
 
     async def _shutdown_watcher(self) -> None:
+        """Watch for shutdown signal and initiate cleanup.
+
+        This background task waits for the shutdown event and then triggers
+        cleanup by closing the signaler and cancelling related tasks.
+        It raises CancelledError to terminate the task group.
+
+        :return: None
+        :rtype: None
+        """
         await self.shutdown.wait()
         sig = getattr(self, "signaler", None)
         if sig is not None:
@@ -1741,6 +2288,15 @@ class NekoAgent:
 # Entry Point / Boot
 # ----------------------
 async def main() -> None:
+    """Main entry point for the Neko agent application.
+
+    This function handles command line argument parsing, model loading,
+    authentication (REST login if needed), and agent initialization.
+    It supports both direct WebSocket connections and REST-based login.
+
+    :return: None
+    :rtype: None
+    """
     import argparse
 
     p = argparse.ArgumentParser("neko_agent", description="Production-ready Neko v3 WebRTC agent (ShowUI-2B)")
@@ -1845,5 +2401,13 @@ if __name__ == "__main__":
     asyncio.run(main())
 
 def cli() -> None:
-    """Synchronous console entrypoint wrapper for packaging."""
+    """Synchronous console entrypoint wrapper for packaging.
+
+    This function provides a synchronous entry point that can be used
+    as a console script in package installation. It simply runs the
+    async main() function using asyncio.run().
+
+    :return: None
+    :rtype: None
+    """
     asyncio.run(main())

@@ -405,6 +405,9 @@ class Broker:
             self.topic_queue("system").put_nowait(msg)
         elif ev.startswith("chat/"):
             self.topic_queue("chat").put_nowait(msg)
+        elif ev.startswith("send/"):
+            # Treat opaque send channel messages as chat-like for task intake.
+            self.topic_queue("chat").put_nowait(msg)
         else:
             self.topic_queue("misc").put_nowait(msg)
 
@@ -678,7 +681,9 @@ class NekoAgent:
     ):
         self.signaler = Signaler(ws_url)
         self.frame_source: Optional[FrameSource] = None
-        self.nav_task = nav_task
+        # In online mode the agent should start without a task and
+        # wait for chat-provided tasks instead.
+        self.nav_task = nav_task if not online else ""
         self.nav_mode = nav_mode
         self.max_steps = max_steps
         self.refinement_steps = refinement_steps
@@ -692,6 +697,11 @@ class NekoAgent:
         self.is_lite = False
         self._tg: Optional[asyncio.TaskGroup] = None
         self._current_inference_task: Optional[asyncio.Future] = None
+
+        # Online task orchestration helpers
+        self._is_running_task: bool = False
+        self._pending_task: Optional[str] = None
+        self._new_task_event: asyncio.Event = asyncio.Event()
 
         self.session_id: Optional[str] = None
         self.screen_size: Tuple[int,int] = (1280, 720)
@@ -1039,27 +1049,79 @@ class NekoAgent:
                     msg = await asyncio.wait_for(q.get(), timeout=0.5)
                 except asyncio.TimeoutError:
                     continue
+                ev = msg.get("event", "")
                 payload = msg.get("payload", {})
-                task_update = None
-                content = payload.get("content")
-                if isinstance(content, dict):
-                    task_update = content.get("text")
-                elif isinstance(content, str):
-                    task_update = content
-                if not task_update:
-                    task_update = payload.get("text") or payload.get("message")
-                if task_update and isinstance(task_update, str):
-                    logger.info("Chat task update: %s", task_update)
-                    self.nav_task = task_update
+
+                # Ignore messages that originate from this agent's session (self-echo)
+                sender_id = None
+                if ev.startswith("chat/"):
+                    sender_id = payload.get("id")
+                elif ev.startswith("send/"):
+                    sender_id = payload.get("sender")
+                if sender_id and self.session_id and sender_id == self.session_id:
+                    continue
+
+                incoming_text: Optional[str] = None
+
+                # Plugin chat: server→client payload: { id, created, content: { text } }
+                # Client→server (not used here) would be { text }
+                if ev == "chat/message":
+                    content = payload.get("content")
+                    if isinstance(content, dict):
+                        incoming_text = content.get("text")
+                    elif isinstance(content, str):
+                        incoming_text = content
+                    if not incoming_text:
+                        incoming_text = payload.get("text") or payload.get("message")
+
+                # Opaque send channel: treat subject "task" or body starting with "/task"
+                elif ev in ("send/broadcast", "send/unicast"):
+                    subject = payload.get("subject")
+                    body = payload.get("body")
+                    if isinstance(body, str):
+                        incoming_text = body
+                    elif isinstance(body, dict):
+                        incoming_text = body.get("text") or body.get("message")
+                    # Require explicit marker if not subject == "task"
+                    if subject and isinstance(subject, str) and subject.lower() == "task":
+                        pass  # accept
+                    else:
+                        # Only accept if text looks like a slash task command
+                        if not (isinstance(incoming_text, str) and incoming_text.strip().startswith("/task")):
+                            incoming_text = None
+
+                if not (incoming_text and isinstance(incoming_text, str)):
+                    continue
+
+                # Only accept slash-task commands for task updates
+                text = incoming_text.strip()
+                if text.lower().startswith("/task"):
+                    parts = text.split(" ", 1)
+                    new_task = parts[1].strip() if len(parts) > 1 else ""
+                    if not new_task:
+                        await self._send_chat_safe("Usage: /task <instruction>")
+                        continue
+
+                    logger.info("Chat task update: %s", new_task)
+                    if self.online and self._is_running_task:
+                        self._pending_task = new_task
+                        logger.info("Task queued until current run completes.")
+                    else:
+                        self.nav_task = new_task
+                        if self.online:
+                            self._new_task_event.set()
         except asyncio.CancelledError:
             return
 
     # --- Main loop: observe -> decide -> act
     async def _main_loop(self) -> None:
-        history: List[Dict[str, Any]] = []
-        step = 0
-        no_img_since = time.monotonic()
+        """Run navigation cycles. In online mode, wait for chat tasks.
 
+        Behavior:
+        - Offline: run once with `self.nav_task`, then request shutdown.
+        - Online: wait for a task from chat, run it, report progress to chat,
+          then wait for the next task without exiting.
+        """
         try:
             # Wait for the first frame, but not forever
             if self.frame_source and hasattr(self.frame_source, "first_frame"):
@@ -1069,54 +1131,93 @@ class NekoAgent:
                     logger.error("No video frames received within 5s after connect; aborting run.")
                     return
 
-            while not self.shutdown.is_set() and step < self.max_steps:
-                navigation_steps.inc()
-                if not self.frame_source:
-                    await asyncio.sleep(0.01); continue
-
-                # Stop promptly if the connection has closed (important for lite mode)
-                if self.signaler._closed.is_set():
-                    logger.warning("Connection closed; stopping navigation loop")
-                    break
-
-                img = await self.frame_source.get()
-                if img is None:
-                    # Give up if we can't decode frames for a while
-                    if time.monotonic() - no_img_since > 5.0:
-                        logger.error("No decodable frames for 5s; aborting current run.")
+            while not self.shutdown.is_set():
+                # In online mode, block until we have a task
+                if self.online:
+                    ready_announced = False
+                    while not (self.nav_task and self.nav_task.strip()) and not self.shutdown.is_set():
+                        if not ready_announced:
+                            await self._send_chat_safe("Ready. Send a task in chat to begin.")
+                            ready_announced = True
+                        try:
+                            await asyncio.wait_for(self._new_task_event.wait(), timeout=10.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        finally:
+                            self._new_task_event.clear()
+                    if self.shutdown.is_set():
                         break
-                    await asyncio.sleep(0.01)
-                    continue
+                    await self._send_chat_safe(f"Starting task: {self.nav_task}")
 
+                history: List[Dict[str, Any]] = []
+                step = 0
                 no_img_since = time.monotonic()
-                img = resize_and_validate_image(img)
-                act = await self._navigate_once(img, history, step)
-                if not act or act.get("action") == "ANSWER":
-                    break
-                history.append(act)
-                step += 1
-                await asyncio.sleep(0.01)
+                self._is_running_task = True
+
+                while not self.shutdown.is_set() and step < self.max_steps:
+                    navigation_steps.inc()
+                    if not self.frame_source:
+                        await asyncio.sleep(0.01); continue
+
+                    # Stop promptly if the connection has closed (important for lite mode)
+                    if self.signaler._closed.is_set():
+                        logger.warning("Connection closed; stopping navigation loop")
+                        break
+
+                    img = await self.frame_source.get()
+                    if img is None:
+                        # Give up if we can't decode frames for a while
+                        if time.monotonic() - no_img_since > 5.0:
+                            logger.error("No decodable frames for 5s; aborting current run.")
+                            break
+                        await asyncio.sleep(0.01)
+                        continue
+
+                    no_img_since = time.monotonic()
+                    img = resize_and_validate_image(img)
+                    act = await self._navigate_once(img, history, step)
+                    if not act or act.get("action") == "ANSWER":
+                        break
+                    history.append(act)
+                    step += 1
+                    await asyncio.sleep(0.01)
+
+                self._is_running_task = False
+                logger.info("Run complete: steps=%d", step)
+                if self.online:
+                    await self._send_chat_safe(f"Completed task: {self.nav_task} (steps={step}).")
+                    # Rotate to any queued task or clear and wait again
+                    if self._pending_task:
+                        self.nav_task = self._pending_task
+                        self._pending_task = None
+                        # loop continues to start next task immediately
+                    else:
+                        self.nav_task = ""
+                        # loop will wait for next task
+                        continue
+                else:
+                    logger.info("Offline mode; requesting clean shutdown.")
+                    self.shutdown.set()
+                    return
         except asyncio.CancelledError:
             logger.info("Navigation loop cancelled - shutting down")
             raise
         except Exception as e:
             logger.error("Navigation loop error: %s", e, exc_info=True)
-        finally:
-            if self.shutdown.is_set():
-                logger.info("Agent shutdown requested: steps=%d", step)
-            else:
-                logger.info("Run complete: steps=%d", step)
-                if self.online:
-                    logger.info("Online mode enabled; idling for more commands.")
-                    try:
-                        while not self.shutdown.is_set() and not getattr(self.signaler, "_closed", asyncio.Event()).is_set():
-                            await asyncio.sleep(0.5)
-                    except asyncio.CancelledError:
-                        return
-                else:
-                    logger.info("Offline mode; requesting clean shutdown.")
-                    self.shutdown.set()
             return
+
+    async def _send_chat_safe(self, text: str) -> None:
+        """Send a chat/message event if the WS is open.
+
+        This logs and suppresses any send errors so it never disrupts the
+        primary navigation loop.
+        """
+        try:
+            if getattr(self.signaler, "ws", None) and not self.signaler._closed.is_set():
+                # Neko v3 chat plugin expects payload shape {"text": string}
+                await self.signaler.send({"event": "chat/message", "payload": {"text": text}})
+        except Exception:
+            logger.debug("Failed to send chat message", exc_info=True)
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
         try:
@@ -1285,6 +1386,14 @@ class NekoAgent:
                 await self.signaler.send({"event":"control/keyup","payload":{"keysym":ks}})
 
         try:
+            # Announce action in chat (online or offline for visibility)
+            action_preview = {
+                "action": typ,
+                "value": val if isinstance(val, (str, int, float)) else None,
+                "position": pos,
+            }
+            await self._send_chat_safe(f"Action: {json.dumps(action_preview, ensure_ascii=False)}")
+
             if typ in {"CLICK","TAP","SELECT","HOVER"} and isinstance(pos, list) and len(pos) == 2:
                 x,y = to_xy(pos)
                 await move(x,y)
@@ -1347,10 +1456,12 @@ class NekoAgent:
                 await key_once("c")
                 await key_up("Control")
                 logger.info("[COPY] hint=%r", action.get("value"))
+                await self._send_chat_safe("Copied selection to clipboard.")
                 return
 
             if typ == "ANSWER":
                 logger.info("[ANSWER] %r", val)
+                await self._send_chat_safe(f"Answer: {val}")
                 return
 
             logger.warning("Unsupported or malformed action: %r", action)
@@ -1569,6 +1680,12 @@ async def main() -> None:
     args = p.parse_args()
 
     logging.getLogger().setLevel(args.loglevel.upper())
+
+    # In online mode, ignore any provided task and start idle.
+    if args.online:
+        if args.task and args.task.strip():
+            logger.info("--online specified; ignoring initial --task and waiting for chat tasks.")
+        args.task = ""
 
     logger.info("Loading model/processor ...")
     device = "cpu"

@@ -3,3 +3,5 @@
 tmp/*
 .env
 src/*.egg-info
+.npm-global
+src/__pycache__

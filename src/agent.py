@@ -662,6 +662,7 @@ class NekoAgent:
         refinement_steps: int = REFINEMENT_STEPS,
         metrics_port: int = DEFAULT_METRIC_PORT,
         audio: bool = AUDIO_DEFAULT,
+        online: bool = False,
     ):
         self.signaler = Signaler(ws_url)
         self.frame_source: Optional[FrameSource] = None
@@ -670,6 +671,7 @@ class NekoAgent:
         self.max_steps = max_steps
         self.refinement_steps = refinement_steps
         self.audio = audio
+        self.online = online
         self.model = model
         self.processor = processor
         self.run_id = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
@@ -688,7 +690,12 @@ class NekoAgent:
             _APP=self.nav_mode,
             _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode],
         )
-        start_http_server(metrics_port)
+        # Start Prometheus metrics server and keep a handle for clean shutdown
+        try:
+            self._metrics_server = start_http_server(metrics_port)
+        except Exception:
+            # Older prometheus-client may return None or raise; continue without metrics handle
+            self._metrics_server = None
 
 
     async def run(self) -> None:
@@ -731,6 +738,8 @@ class NekoAgent:
                     # Use TaskGroup (Python 3.11+; optimized for 3.13)
                     async with asyncio.TaskGroup() as tg:
                         self._tg = tg
+                        # Watcher to cancel the group on shutdown
+                        tg.create_task(self._shutdown_watcher(), name="shutdown-watcher")
                         tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
                         tg.create_task(self._consume_chat_topic())     # updates to nav task
                         if not self.is_lite:
@@ -751,6 +760,9 @@ class NekoAgent:
                 if not self.shutdown.is_set():
                     logger.info("Disconnected — attempting to reconnect shortly.")
                     await asyncio.sleep(0.5)
+                else:
+                    logger.info("Shutdown requested — exiting reconnection loop.")
+                    break
 
     # --- Media / Signaling
     async def _setup_media(self, offer_msg: Optional[Dict[str, Any]] = None) -> None:
@@ -1169,6 +1181,8 @@ class NekoAgent:
                 await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             logger.info("🚫 Navigation loop cancelled - shutting down gracefully")
+            # Propagate cancellation so the TaskGroup cancels sibling tasks
+            raise
         except Exception as e:
             logger.error("❌ Navigation loop error: %s", e, exc_info=True)
         finally:
@@ -1176,6 +1190,20 @@ class NekoAgent:
                 logger.info("🏁 Agent shutdown requested: steps completed=%d", step)
             else:
                 logger.info("Run complete: steps=%d", step)
+                if self.online:
+                    logger.info("Online mode enabled; idling for more commands.")
+                    # Dummy idle: keep task alive until shutdown or disconnect
+                    try:
+                        while not self.shutdown.is_set() and not getattr(self.signaler, "_closed", asyncio.Event()).is_set():
+                            await asyncio.sleep(0.5)
+                    except asyncio.CancelledError:
+                        # Propagate to cancel siblings
+                        raise
+                else:
+                    logger.info("Offline mode; requesting clean shutdown.")
+                    self.shutdown.set()
+                    # Cancel siblings and exit TaskGroup to allow cleanup
+                    raise asyncio.CancelledError
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
         """Log inference progress every 2 seconds with elapsed time."""
@@ -1492,15 +1520,17 @@ class NekoAgent:
         try:
             # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
-            # Cancel any running tasks created in run()
-            try:
-                for t in list(self._tasks):
-                    if not t.done():
-                        t.cancel()
-                if self._tasks:
-                    await asyncio.gather(*self._tasks, return_exceptions=True)
-            finally:
-                self._tasks.clear()
+            # Cancel any running Signaler tasks (WS read/send)
+            sig = getattr(self, "signaler", None)
+            if sig is not None:
+                try:
+                    for t in list(sig._tasks):
+                        if not t.done():
+                            t.cancel()
+                    if sig._tasks:
+                        await asyncio.gather(*sig._tasks, return_exceptions=True)
+                finally:
+                    sig._tasks.clear()
 
             # Shutdown model executor thread pool
             if hasattr(self, '_model_executor'):
@@ -1560,8 +1590,100 @@ class NekoAgent:
                             await sig.close()
                     except asyncio.TimeoutError:
                         pass
+
+            # Stop Prometheus HTTP server if we started one
+            ms = getattr(self, "_metrics_server", None)
+            if ms is not None:
+                with contextlib.suppress(Exception):
+                    # Prefer a graceful shutdown if supported
+                    if hasattr(ms, "shutdown"):
+                        ms.shutdown()
+                    if hasattr(ms, "server_close"):
+                        ms.server_close()
+                try:
+                    delattr(self, "_metrics_server")
+                except Exception:
+                    pass
+
+            # As a fallback, detach collectors to avoid lingering background activity
+            try:
+                import prometheus_client
+                reg = prometheus_client.REGISTRY
+                if hasattr(reg, "_collector_to_names"):
+                    reg._collector_to_names.clear()
+                if hasattr(reg, "_names_to_collectors"):
+                    reg._names_to_collectors.clear()
+            except Exception:
+                pass
+
+            # Final step: Force cleanup of any lingering background threads
+            try:
+                import threading
+                import time
+                
+                # Give threads a brief moment to cleanup naturally
+                await asyncio.sleep(0.2)
+                
+                # Check for lingering threads that might prevent exit
+                active_threads = [t for t in threading.enumerate() 
+                                if t.is_alive() and t != threading.current_thread()]
+                if active_threads:
+                    thread_names = [t.name for t in active_threads]
+                    logger.warning("Background threads still active: %s", thread_names)
+                    
+                    # For aiortc and other stubborn background threads, force process exit
+                    # This is necessary because some C extension threads don't respect Python cleanup
+                    if any("aiortc" in name.lower() or "av-" in name.lower() or 
+                          name.startswith("Thread-") for name in thread_names):
+                        logger.info("Forcing process exit due to persistent media threads")
+                        # Schedule immediate exit to ensure it happens
+                        def force_exit():
+                            import os
+                            os._exit(0)
+                        
+                        # Give logs a moment to flush, then force exit
+                        import threading
+                        exit_timer = threading.Timer(0.3, force_exit)
+                        exit_timer.daemon = True
+                        exit_timer.start()
+                        
+            except Exception:
+                pass
         finally:
             self._cleaning = False
+            logger.info("Cleanup complete; agent resources released.")
+
+    async def _shutdown_watcher(self) -> None:
+        """Wait for shutdown, then stop background loops and cancel group.
+
+        This does minimal, targeted cancellation of background tasks created
+        outside the TaskGroup (RTCP keepalive and WS loops) so they stop
+        promptly. Full resource cleanup still happens exactly once in
+        ``run()``'s ``finally`` block.
+        """
+        await self.shutdown.wait()
+
+        # Immediately stop RTCP keepalive if it exists (created outside TG)
+        if hasattr(self, "_rtcp_task"):
+            try:
+                self._rtcp_task.cancel()
+            except Exception:
+                pass
+
+        # Nudge WebSocket loops to exit quickly without fully closing here
+        sig = getattr(self, "signaler", None)
+        if sig is not None:
+            try:
+                # Signal loops to stop and cancel their tasks
+                sig._closed.set()
+                for t in list(getattr(sig, "_tasks", [])):
+                    if not t.done():
+                        t.cancel()
+            except Exception:
+                pass
+
+        # Cancel the TaskGroup by raising; cleanup is performed in ``run()``
+        raise asyncio.CancelledError
 
 # ----------------------
 # Entry Point / Boot
@@ -1577,6 +1699,7 @@ async def main() -> None:
     p.add_argument("--metrics-port", type=int, default=DEFAULT_METRIC_PORT, help="Prometheus metrics port")
     p.add_argument("--loglevel",   default=os.environ.get("NEKO_LOGLEVEL","INFO"), help="Logging level")
     p.add_argument("--no-audio",   dest="audio", action="store_false", help="Disable audio stream")
+    p.add_argument("--online",     action="store_true", help="Keep running after task completes and wait for more commands")
     p.add_argument("--neko-url",   default=os.environ.get("NEKO_URL",None), help="Base https://host for REST login")
     p.add_argument("--username",   default=os.environ.get("NEKO_USER",None), help="REST username")
     p.add_argument("--password",   default=os.environ.get("NEKO_PASS",None), help="REST password")
@@ -1660,6 +1783,7 @@ async def main() -> None:
         max_steps=args.max_steps,
         metrics_port=args.metrics_port,
         audio=args.audio,
+        online=args.online,
     )
     await agent.run()
 

@@ -1,1035 +1,1173 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-src/yap.py — Neko WebRTC TTS broadcaster (12-factor microservice)
+src/yap.py — Neko WebRTC TTS broadcaster (12-factor)
 
 What it does
 ------------
-- Connects to a Neko server (same /api/login and /api/ws flow as agent/capture).
-- Joins the room as a WebRTC peer and adds one outbound **audio** track.
-- Listens to chat for `/yap ...` commands and speaks the text over the room audio.
-- Supports streaming mode: `/yap:begin` ... (messages) ... `/yap:end`
-- `/yap:stop` cancels queued synthesis and clears the playout buffer.
-- Chunked + parallel synthesis with overlap-safe crossfading at frame level.
-- Uses **F5-TTS** (preferred) when available; otherwise fails with a clear error.
+- Connects to the Neko server (same WS signaling as agent/capture).
+- Adds one outbound WebRTC audio track (aiortc + PyAV).
+- Listens to chat for /yap commands:
+  - /yap <text>           → speak immediately
+  - /yap:begin ... /yap:end  → streaming mode (incremental chunking)
+  - /yap:stop             → cancel/flush current queue
+  - /yap:voice set ...    → switch active voice/style/params live
+  - /yap:voice add ...    → register a new voice in voices.json
+  - /yap:voice reload     → hot-reload voices.json
+- Low-latency pipeline: punctuation-aware segmentation → parallel F5-TTS
+  workers → crossfade splicer → jitter-buffered WebRTC playout at 48kHz.
 
-Tunable via environment variables or CLI flags (12-factor):
-- NEKO_WS or (NEKO_URL, NEKO_USER, NEKO_PASS)   — connection
-- YAP_REF_AUDIO, YAP_REF_TEXT                   — reference voice & transcript
-- YAP_MODEL="F5-TTS"    YAP_VOCODER="vocos-mel-24khz"
-- YAP_SR=48000          YAP_CHANNELS=1          — WebRTC audio format
-- YAP_CHUNK_CHARS=220   YAP_CONCURRENCY=2       — chunking / parallelism
-- YAP_FADE_MS=80        YAP_FRAME_MS=20         — crossfade & RTP frame size
-- YAP_CFG=2.0           YAP_STEPS=32            — F5-TTS sampling knobs
-- YAP_SPEED=1.0         YAP_RMS=-20.0           — F5-TTS loudness/speed
-- YAP_LOGLEVEL=INFO     YAP_LOG_FORMAT=text|json
+Dependencies
+------------
+- aiortc, av (PyAV), websockets, numpy
+- F5-TTS: https://github.com/SWivid/F5-TTS
+  (imports: from f5_tts.infer.api import F5TTS, from f5_tts.infer.utils_infer import remove_silence_for_generated_wav)
+- Optional resampling backends (first that imports will be used):
+  - torchaudio  OR  scipy.signal.resample_poly  OR fallback (linear)
 
-Example:
-  python -m src.yap --neko-url https://host --username alice --password s3cr3t \
-    --ref-audio path/to/voice.wav --ref-text "reference transcript"
+12-Factor
+---------
+- All config via env/CLI (see Settings below).
+- No side effects at import time.
+- Structured logging (text/json).
+- Graceful shutdown on SIGINT/SIGTERM.
 
-Dependencies (same shells/images as agent/capture):
-  aiortc, av (PyAV), websockets, torch (+ F5-TTS api.py & weights), numpy
 """
 
 from __future__ import annotations
 
-import asyncio
-import base64
-import contextlib
-import dataclasses
-import json
-import logging
-import math
+# stdlib
 import os
-import queue
-import random
-import signal
+import re
+import io
+import json
 import sys
-import tempfile
 import time
+import math
+import signal
+import asyncio
+import logging
+import contextlib
+import threading
+import tempfile
 import uuid
-import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
+# third-party
 import numpy as np
 import websockets
 
-# aiortc & PyAV
+try:
+    import av  # PyAV
+except Exception as e:  # pragma: no cover
+    print("PyAV (av) is required. pip install av", file=sys.stderr)
+    raise
+
 from aiortc import (
     RTCPeerConnection,
-    RTCConfiguration,
-    RTCIceCandidate,
-    RTCIceServer,
     RTCSessionDescription,
+    RTCIceCandidate,
+    RTCConfiguration,
+    RTCIceServer,
     MediaStreamTrack,
 )
 from aiortc.sdp import candidate_from_sdp
-from av import AudioFrame
-from av.audio.resampler import AudioResampler
 
-# ---------- Optional import of F5-TTS API ----------
-# Expect an `api.py` providing class F5TTS with `.load_ema_model`, `.load_vocoder_model`, `.infer(...)`
-_F5_AVAILABLE = False
+
+# ----------------------
+# Resampling helpers
+# ----------------------
+_RESAMPLE_BACKEND = None
 try:
-    # Local module alongside this service (recommended: vendor api.py or install from your repo)
-    from api import F5TTS  # type: ignore
+    import torch
+    import torchaudio  # type: ignore
 
-    _F5_AVAILABLE = True
-except Exception:  # pragma: no cover - soft failure with clear message later
-    _F5_AVAILABLE = False
+    def _resample(wave: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+        global _RESAMPLE_BACKEND
+        _RESAMPLE_BACKEND = _RESAMPLE_BACKEND or "torchaudio"
+        t = torch.as_tensor(wave.T)  # [C, N]
+        out = torchaudio.functional.resample(t, sr_from, sr_to)
+        return out.T.contiguous().cpu().numpy()
 
-
-# =========================
-# Configuration (12-factor)
-# =========================
-
-def env_bool(name: str, default: bool) -> bool:
-    v = os.environ.get(name, str(int(default)))
+except Exception:
     try:
-        return bool(int(v))
+        from scipy.signal import resample_poly  # type: ignore
+        from math import gcd
+
+        def _resample(wave: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+            global _RESAMPLE_BACKEND
+            _RESAMPLE_BACKEND = _RESAMPLE_BACKEND or "scipy"
+            g = math.gcd(sr_from, sr_to)
+            up, down = sr_to // g, sr_from // g
+            return resample_poly(wave, up, down, axis=0)
+
     except Exception:
-        return v.strip().lower() in {"true", "t", "yes", "y", "on"}
+        def _resample(wave: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+            """Very simple linear resampler (fallback)."""
+            global _RESAMPLE_BACKEND
+            _RESAMPLE_BACKEND = _RESAMPLE_BACKEND or "linear"
+            if sr_from == sr_to or wave.size == 0:
+                return wave
+            ratio = sr_to / sr_from
+            n_src = wave.shape[0]
+            n_dst = int(round(n_src * ratio))
+            x = np.linspace(0.0, 1.0, n_src, endpoint=False)
+            xi = np.linspace(0.0, 1.0, n_dst, endpoint=False)
+            out = np.empty((n_dst, wave.shape[1]), dtype=wave.dtype)
+            for ch in range(wave.shape[1]):
+                out[:, ch] = np.interp(xi, x, wave[:, ch])
+            return out
 
 
+# ----------------------
+# Settings (12-factor)
+# ----------------------
 @dataclass
 class Settings:
     # Connection
-    ws: str
-    neko_url: str
-    username: str
-    password: str
+    ws_url: str = field(default_factory=lambda: os.environ.get("YAP_WS", os.environ.get("NEKO_WS", "")))
+    neko_url: Optional[str] = field(default_factory=lambda: os.environ.get("NEKO_URL", None))
+    username: Optional[str] = field(default_factory=lambda: os.environ.get("NEKO_USER", None))
+    password: Optional[str] = field(default_factory=lambda: os.environ.get("NEKO_PASS", None))
 
-    # Logging
-    loglevel: str
-    log_format: str  # text|json
+    # Audio / playout
+    sr: int = int(os.environ.get("YAP_SR", "48000"))
+    channels: int = int(os.environ.get("YAP_AUDIO_CHANNELS", "1"))
+    frame_ms: int = int(os.environ.get("YAP_FRAME_MS", "20"))
+    jitter_max_sec: float = float(os.environ.get("YAP_JITTER_MAX_SEC", "6.0"))
 
-    # Audio / RTP
-    sample_rate: int
-    channels: int
-    rtp_frame_ms: int
-    fade_ms: int
+    # TTS / pipeline
+    parallel: int = int(os.environ.get("YAP_PARALLEL", "2"))
+    chunk_target_sec: float = float(os.environ.get("YAP_CHUNK_TARGET_SEC", "3.0"))
+    max_chunk_chars: int = int(os.environ.get("YAP_MAX_CHARS", "350"))
+    overlap_ms: int = int(os.environ.get("YAP_OVERLAP_MS", "30"))
 
-    # F5-TTS
-    use_f5: bool
-    model_name: str
-    vocoder_name: str
-    ref_audio: str
-    ref_text: str
-    cfg_strength: float
-    nfe_step: int
-    speed: float
-    target_rms: float
-    remove_silence: bool
-
-    # Chunking / parallelism
-    chunk_chars: int
-    concurrency: int
-    queue_seconds: float
+    # Voice
+    voices_dir: str = os.environ.get("YAP_VOICES_DIR", "./voices")
+    default_speaker: str = os.environ.get("YAP_SPK_DEFAULT", "default")
 
     # Misc
-    seed: Optional[int]
+    log_level: str = os.environ.get("YAP_LOGLEVEL", "INFO")
+    log_format: str = os.environ.get("YAP_LOG_FORMAT", "text")  # 'text'|'json'
+    metrics_port: int = int(os.environ.get("YAP_METRICS_PORT", os.environ.get("PORT", "0") or "0"))
 
-    @classmethod
-    def from_env(cls) -> "Settings":
-        return cls(
-            # Connection
-            ws=os.environ.get("NEKO_WS", "").strip(),
-            neko_url=os.environ.get("NEKO_URL", "").strip(),
-            username=os.environ.get("NEKO_USER", "").strip(),
-            password=os.environ.get("NEKO_PASS", "").strip(),
-            # Logging
-            loglevel=os.environ.get("YAP_LOGLEVEL", "INFO").upper(),
-            log_format=os.environ.get("YAP_LOG_FORMAT", "text").lower(),
-            # Audio / RTP
-            sample_rate=int(os.environ.get("YAP_SR", "48000")),
-            channels=int(os.environ.get("YAP_CHANNELS", "1")),
-            rtp_frame_ms=int(os.environ.get("YAP_FRAME_MS", "20")),
-            fade_ms=int(os.environ.get("YAP_FADE_MS", "80")),
-            # F5-TTS
-            use_f5=env_bool("YAP_USE_F5", True),
-            model_name=os.environ.get("YAP_MODEL", "F5-TTS"),
-            vocoder_name=os.environ.get("YAP_VOCODER", "vocos-mel-24khz"),
-            ref_audio=os.environ.get("YAP_REF_AUDIO", "").strip(),
-            ref_text=os.environ.get("YAP_REF_TEXT", "").strip(),
-            cfg_strength=float(os.environ.get("YAP_CFG", "2.0")),
-            nfe_step=int(os.environ.get("YAP_STEPS", "32")),
-            speed=float(os.environ.get("YAP_SPEED", "1.0")),
-            target_rms=float(os.environ.get("YAP_RMS", "-20.0")),
-            remove_silence=env_bool("YAP_REMOVE_SILENCE", True),
-            # Chunking / parallelism
-            chunk_chars=int(os.environ.get("YAP_CHUNK_CHARS", "220")),
-            concurrency=int(os.environ.get("YAP_CONCURRENCY", "2")),
-            queue_seconds=float(os.environ.get("YAP_QUEUE_SECONDS", "8.0")),
-            # Misc
-            seed=int(os.environ["YAP_SEED"]) if os.environ.get("YAP_SEED") else None,
-        )
+    # ICE policy helpers (optional)
+    stun_url: str = os.environ.get("YAP_STUN_URL", "stun:stun.l.google.com:19302")
+    turn_url: Optional[str] = os.environ.get("YAP_TURN_URL", None)
+    turn_user: Optional[str] = os.environ.get("YAP_TURN_USER", None)
+    turn_pass: Optional[str] = os.environ.get("YAP_TURN_PASS", None)
+    ice_policy: str = os.environ.get("YAP_ICE_POLICY", "strict")  # 'strict'|'all'
+
+    def validate(self) -> List[str]:
+        errs = []
+        if not (self.ws_url or (self.neko_url and self.username and self.password)):
+            errs.append("Provide YAP_WS or (NEKO_URL, NEKO_USER, NEKO_PASS).")
+        if self.channels not in (1, 2):
+            errs.append("YAP_AUDIO_CHANNELS must be 1 or 2.")
+        if self.frame_ms not in (10, 20, 30, 40, 60):
+            errs.append("YAP_FRAME_MS must be typical Opus frame (10/20/30/40/60).")
+        if self.sr != 48000:
+            # aiortc + WebRTC expect 48k; we still allow other but warn
+            pass
+        return errs
 
 
-def setup_logging(s: Settings) -> None:
+# ----------------------
+# Logging
+# ----------------------
+class _JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        d = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "lvl": record.levelname,
+            "msg": record.getMessage(),
+            "logger": record.name,
+        }
+        if record.exc_info:
+            d["exc"] = self.formatException(record.exc_info)
+        return json.dumps(d, ensure_ascii=False)
+
+
+def setup_logging(settings: Settings) -> logging.Logger:
     root = logging.getLogger()
     for h in list(root.handlers):
         root.removeHandler(h)
-    if s.log_format == "json":
-        class _Json(logging.Formatter):
-            def format(self, record: logging.LogRecord) -> str:
-                data = {
-                    "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
-                    "lvl": record.levelname,
-                    "msg": record.getMessage(),
-                    "logger": record.name,
-                }
-                if record.exc_info:
-                    data["exc"] = self.formatException(record.exc_info)
-                return json.dumps(data, ensure_ascii=False)
-        fmt = _Json()
-    else:
-        fmt = logging.Formatter("[%(asctime)s] %(levelname)-7s %(message)s", "%H:%M:%S")
-    ch = logging.StreamHandler()
-    ch.setFormatter(fmt)
-    root.addHandler(ch)
-    root.setLevel(s.loglevel)
+    h = logging.StreamHandler()
+    h.setFormatter(_JsonFormatter() if settings.log_format == "json" else logging.Formatter(
+        "[%(asctime)s] %(name)s %(levelname)s - %(message)s", "%H:%M:%S"
+    ))
+    root.addHandler(h)
+    root.setLevel(settings.log_level.upper())
+    # quiet noisy libs
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    logging.getLogger("aiortc").setLevel(logging.WARNING)
+    logging.getLogger("aioice").setLevel(logging.WARNING)
+    return logging.getLogger("yap")
 
 
-log = logging.getLogger("yap")
+# ----------------------
+# WS Broker / Signaler
+# ----------------------
+class LatestOnly:
+    def __init__(self) -> None:
+        self._val = None
+        self._ev = asyncio.Event()
 
+    def set(self, v):
+        self._val = v
+        self._ev.set()
 
-# =========================
-# WS broker / signaler
-# =========================
+    async def get(self):
+        await self._ev.wait()
+        self._ev.clear()
+        return self._val
+
 
 class Broker:
     def __init__(self) -> None:
-        self.qs: Dict[str, asyncio.Queue] = {}
-        self.latest: Dict[str, asyncio.Future] = {}
+        self.queues: Dict[str, asyncio.Queue] = {}
+        self.latest: Dict[str, LatestOnly] = {}
+        self.waiters: Dict[str, asyncio.Future] = {}
 
-    def queue(self, name: str, maxsize: int = 1024) -> asyncio.Queue:
-        if name not in self.qs:
-            self.qs[name] = asyncio.Queue(maxsize=maxsize)
-        return self.qs[name]
+    def topic_queue(self, name: str, maxsize: int = 512) -> asyncio.Queue:
+        if name not in self.queues:
+            self.queues[name] = asyncio.Queue(maxsize=maxsize)
+        return self.queues[name]
+
+    def topic_latest(self, name: str) -> LatestOnly:
+        if name not in self.latest:
+            self.latest[name] = LatestOnly()
+        return self.latest[name]
 
     def publish(self, msg: Dict[str, Any]) -> None:
         ev = msg.get("event", "")
+        if (rid := msg.get("reply_to")) and (fut := self.waiters.pop(rid, None)):
+            if not fut.done():
+                fut.set_result(msg)
+            return
         if ev.startswith("signal/"):
-            self.queue("signal").put_nowait(msg)
+            if ev in ("signal/offer", "signal/provide", "signal/answer", "signal/close"):
+                self.topic_queue("control").put_nowait(msg)
+            elif ev == "signal/candidate":
+                self.topic_queue("ice").put_nowait(msg)
+            elif ev == "signal/video":
+                self.topic_latest("video").set(msg)
+            else:
+                self.topic_queue("signal").put_nowait(msg)
         elif ev.startswith("chat/") or ev.startswith("send/"):
-            self.queue("chat").put_nowait(msg)
-        elif ev.startswith("system/") or ev.startswith("error/"):
-            self.queue("system").put_nowait(msg)
+            self.topic_queue("chat").put_nowait(msg)
+        elif ev.startswith("system/"):
+            self.topic_queue("system").put_nowait(msg)
         else:
-            self.queue("misc").put_nowait(msg)
+            self.topic_queue("misc").put_nowait(msg)
 
 
 class Signaler:
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str):
         self.url = url
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self.broker = Broker()
-        self._sendq: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue(maxsize=512)
+        self._sendq: asyncio.Queue = asyncio.Queue(maxsize=256)
         self._closed = asyncio.Event()
         self._tasks: List[asyncio.Task] = []
 
-    async def connect(self) -> None:
+    async def connect(self):
         backoff = 1.0
         while not self._closed.is_set():
             try:
                 self.ws = await websockets.connect(
-                    self.url,
-                    ping_interval=30,
-                    ping_timeout=60,
-                    max_size=10_000_000,
-                    max_queue=1024,
+                    self.url, ping_interval=30, ping_timeout=60, max_size=10_000_000
                 )
-                log.info("WS connected: %s", self._safe_url(self.url))
-                self._tasks = [
-                    asyncio.create_task(self._read_loop(), name="ws-read"),
-                    asyncio.create_task(self._send_loop(), name="ws-send"),
-                ]
+                logging.getLogger("yap").info("WS connected")
+                self._tasks.append(asyncio.create_task(self._read_loop(), name="ws-read"))
+                self._tasks.append(asyncio.create_task(self._send_loop(), name="ws-send"))
                 return
             except Exception as e:
-                delay = min(30.0, backoff + random.random() * backoff)
-                log.error("WS connect failed: %s; retry in %.1fs", e, delay)
-                await asyncio.sleep(delay)
-                backoff = min(30.0, backoff * 1.5)
+                logging.getLogger("yap").error("WS connect error: %s (retry in %.1fs)", e, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 1.6)
 
-    async def close(self) -> None:
+    async def close(self):
         self._closed.set()
-        for t in self._tasks:
+        for t in list(self._tasks):
             t.cancel()
         self._tasks.clear()
         if self.ws:
-            try:
+            with contextlib.suppress(Exception):
                 await self.ws.close()
                 if hasattr(self.ws, "wait_closed"):
                     await self.ws.wait_closed()
-            except Exception:
-                pass
             self.ws = None
 
-    async def send(self, msg: Dict[str, Any]) -> None:
-        await self._sendq.put(msg)
-
-    async def _send_loop(self) -> None:
+    async def _read_loop(self):
         try:
-            while not self._closed.is_set():
-                msg = await self._sendq.get()
-                if not self.ws:
-                    continue
-                try:
-                    await self.ws.send(json.dumps(msg))
-                except Exception:
-                    log.warning("WS send failed (dropped)")
-        except asyncio.CancelledError:
-            pass
-
-    async def _read_loop(self) -> None:
-        try:
-            assert self.ws is not None
             async for raw in self.ws:
                 try:
                     msg = json.loads(raw)
                 except Exception:
                     continue
                 self.broker.publish(msg)
-        except asyncio.CancelledError:
-            pass
         except Exception as e:
-            log.warning("WS read loop ended: %s", e)
+            logging.getLogger("yap").warning("WS reader ended: %s", e)
         finally:
             self._closed.set()
 
-    @staticmethod
-    def _safe_url(url: str) -> str:
+    async def _send_loop(self):
         try:
-            if "?token=" in url:
-                return url.split("?token=", 1)[0] + "?token=***"
+            while not self._closed.is_set():
+                msg = await self._sendq.get()
+                if not self.ws:
+                    break
+                try:
+                    await self.ws.send(json.dumps(msg))
+                except Exception:
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._closed.set()
+
+    async def send(self, msg: Dict[str, Any]) -> None:
+        await self._sendq.put(msg)
+
+
+# ----------------------
+# Voices
+# ----------------------
+@dataclass
+class Voice:
+    speaker: str
+    ref_audio: str
+    ref_text: Optional[str] = None
+    styles: List[str] = field(default_factory=list)
+    params: Dict[str, float] = field(default_factory=dict)
+
+
+class VoiceManager:
+    """Hot-reloadable voice registry backed by voices.json in YAP_VOICES_DIR."""
+
+    def __init__(self, root: str, default_speaker: str, logger: logging.Logger) -> None:
+        self.root = root
+        self.path = os.path.join(self.root, "voices.json")
+        self.default = default_speaker
+        self._voices: Dict[str, Voice] = {}
+        self._logger = logger
+        self.reload()
+
+    def reload(self) -> None:
+        os.makedirs(self.root, exist_ok=True)
+        if not os.path.exists(self.path):
+            # seed a default placeholder if none
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "default": {
+                            "ref_audio": os.path.join(self.root, "default.wav"),
+                            "ref_text": "This is a default reference.",
+                            "styles": ["calm"],
+                            "params": {"rate": 1.0, "pitch": 0.0},
+                        }
+                    },
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+        try:
+            data = json.load(open(self.path, "r", encoding="utf-8"))
+            voices: Dict[str, Voice] = {}
+            for spk, meta in data.items():
+                if not isinstance(meta, dict) or "ref_audio" not in meta:
+                    continue
+                voices[spk] = Voice(
+                    speaker=spk,
+                    ref_audio=meta["ref_audio"],
+                    ref_text=meta.get("ref_text"),
+                    styles=list(meta.get("styles", [])),
+                    params=dict(meta.get("params", {})),
+                )
+            self._voices = voices
+            self._logger.info("Voices reloaded (%d entries)", len(self._voices))
+        except Exception as e:
+            self._logger.error("Failed to load voices.json: %s", e)
+
+    def all(self) -> Dict[str, Voice]:
+        return dict(self._voices)
+
+    def get(self, speaker: Optional[str]) -> Voice:
+        if speaker and speaker in self._voices:
+            return self._voices[speaker]
+        if self.default in self._voices:
+            return self._voices[self.default]
+        # last resort
+        return next(iter(self._voices.values()))
+
+    def add_or_update(self, spk: str, ref_audio: str, ref_text: Optional[str], styles: List[str], params: Dict[str, float]) -> None:
+        data = {}
+        try:
+            data = json.load(open(self.path, "r", encoding="utf-8"))
         except Exception:
             pass
-        return url
+        data[spk] = {
+            "ref_audio": ref_audio,
+            "ref_text": ref_text,
+            "styles": styles,
+            "params": params,
+        }
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        self.reload()
 
 
-# =========================
-# Audio track & playout
-# =========================
+# ----------------------
+# Text segmentation (punct-aware)
+# ----------------------
+_SENT_SPLIT = re.compile(r"(.+?[\.!\?;:]+)(\s+|$)")
+_SOFT_COMMA = re.compile(r",\s+")
 
-class YapAudioTrack(MediaStreamTrack):
-    """
-    MediaStreamTrack(kind="audio") that dequeues 20ms frames (by default) of
-    s16 PCM and feeds them to the RTCPeerConnection.
 
-    Use `enqueue_pcm(pcm, sample_rate)` to push numpy int16 mono/stereo arrays.
-    A resampler (PyAV) converts any incoming sample rate to self.sample_rate.
-    """
+def segment_text(s: str, max_chars: int) -> List[str]:
+    s = (s or "").strip()
+    if not s:
+        return []
+    out: List[str] = []
+    cur = ""
+    for m in _SENT_SPLIT.finditer(s):
+        sent = (m.group(1) or "").strip()
+        cand = (cur + " " + sent).strip() if cur else sent
+        if len(cand) > max_chars:
+            if cur:
+                out.append(cur)
+                cur = sent
+            else:
+                # try soft comma split
+                parts = _SOFT_COMMA.split(sent)
+                buf = ""
+                for p in parts:
+                    pc = (buf + ", " + p).strip(", ").strip()
+                    if len(pc) > max_chars and buf:
+                        out.append(buf)
+                        buf = p
+                    else:
+                        buf = pc
+                if buf:
+                    out.append(buf)
+                cur = ""
+        else:
+            cur = cand
+    tail = s[_SENT_SPLIT.sub(lambda m: m.group(0), s).__len__():]  # unused; just to silence linters
+    if cur:
+        out.append(cur)
+    if not out:
+        out = [s[:max_chars]]
+    return out
 
+
+class StreamAssembler:
+    """Accumulates text across messages and emits stable chunks opportunistically."""
+    def __init__(self, max_chars: int):
+        self.buf = ""
+        self.max_chars = max_chars
+
+    def feed(self, s: str) -> List[str]:
+        """Feed new text; return list of ready chunks; leave tail in buffer."""
+        self.buf += (" " + s.strip()) if self.buf else s.strip()
+        chunks = []
+        parts = segment_text(self.buf, self.max_chars)
+        # Keep last piece as tail if buffer likely incomplete (no terminal punctuation)
+        if parts:
+            *ready, last = parts if len(parts) > 1 else ([], parts[0])
+            # heuristic: if buf ends with terminal punctuation, last is also ready
+            if self.buf.strip().endswith((".", "!", "?", ";", ":")):
+                chunks = parts
+                self.buf = ""
+            else:
+                chunks = ready
+                self.buf = last
+        return chunks
+
+    def flush(self) -> List[str]:
+        parts = segment_text(self.buf, self.max_chars)
+        self.buf = ""
+        return parts
+
+
+# ----------------------
+# PCM queue + Audio track
+# ----------------------
+def float_to_int16(x: np.ndarray) -> np.ndarray:
+    y = np.clip(x, -1.0, 1.0)
+    return (y * 32767.0).astype(np.int16)
+
+
+class PCMQueue:
+    """Bounded PCM jitter buffer with simple drop-oldest backpressure."""
+    def __init__(self, sr: int, ch: int, max_sec: float, logger: logging.Logger):
+        self.sr = sr
+        self.ch = ch
+        self.max_samples = int(sr * max_sec)
+        self._buf = np.zeros((0, ch), dtype=np.int16)
+        self._cv = threading.Condition()
+        self._log = logger
+
+    def clear(self):
+        with self._cv:
+            self._buf = np.zeros((0, self.ch), dtype=np.int16)
+
+    def duration(self) -> float:
+        with self._cv:
+            return float(len(self._buf)) / float(self.sr)
+
+    def push(self, pcm_i16: np.ndarray):
+        if pcm_i16.ndim == 1:
+            pcm_i16 = pcm_i16[:, None]
+        if pcm_i16.shape[1] != self.ch:
+            # mixdown or simple channel duplication
+            if self.ch == 1:
+                pcm_i16 = pcm_i16.mean(axis=1, dtype=np.int16)[:, None]
+            else:
+                pcm_i16 = np.repeat(pcm_i16, 2, axis=1)[:, :2]
+
+        with self._cv:
+            if len(self._buf) == 0:
+                self._buf = pcm_i16.copy()
+            else:
+                self._buf = np.concatenate([self._buf, pcm_i16], axis=0)
+            if len(self._buf) > self.max_samples:
+                drop = len(self._buf) - self.max_samples
+                self._log.debug("PCM jitter overflow; dropping %d samples (%.2fs)", drop, drop / self.sr)
+                self._buf = self._buf[drop:]
+            self._cv.notify_all()
+
+    def pull(self, n: int) -> np.ndarray:
+        with self._cv:
+            # wait briefly for data; if underrun, pad with zeros
+            if len(self._buf) < n:
+                self._cv.wait(timeout=0.02)
+            take = min(n, len(self._buf))
+            if take > 0:
+                out = self._buf[:take].copy()
+                self._buf = self._buf[take:]
+            else:
+                out = np.zeros((0, self.ch), dtype=np.int16)
+            if take < n:
+                pad = np.zeros((n - take, self.ch), dtype=np.int16)
+                out = np.concatenate([out, pad], axis=0)
+            return out
+
+
+class YAPAudioTrack(MediaStreamTrack):
+    """Custom aiortc audio track that pulls from a PCMQueue at fixed frame size."""
     kind = "audio"
 
-    def __init__(self, sample_rate: int = 48000, channels: int = 1, frame_ms: int = 20, queue_seconds: float = 8.0):
+    def __init__(self, pcmq: PCMQueue, frame_ms: int):
         super().__init__()
-        self.sample_rate = int(sample_rate)
-        self.channels = int(channels)
-        self.frame_len = int(self.sample_rate * frame_ms / 1000)  # samples per channel
+        self.q = pcmq
+        self.frame_samples = int(pcmq.sr * frame_ms / 1000)
         self._pts = 0
-        self._time_base = Fraction(1, self.sample_rate)
-        self._queue: "asyncio.Queue[AudioFrame]" = asyncio.Queue(
-            maxsize=max(32, int((self.sample_rate / self.frame_len) * queue_seconds))
-        )
-        self._resampler = AudioResampler(
-            format="s16",
-            layout="mono" if self.channels == 1 else "stereo",
-            rate=self.sample_rate,
-        )
-        self._silence_block = self._make_silence_frame(self.frame_len)
 
-    async def recv(self) -> AudioFrame:
-        """
-        Await next frame; if queue starves, emit encoded silence.
-        """
-        if self.readyState != "live":
-            raise asyncio.CancelledError
-        try:
-            frame = await asyncio.wait_for(self._queue.get(), timeout=0.200)
-            return frame
-        except asyncio.TimeoutError:
-            return self._silence_frame()
-
-    async def enqueue_pcm(self, pcm: np.ndarray, src_rate: int) -> None:
-        """
-        Enqueue a numpy int16 PCM buffer (shape [samples, channels?]) at src_rate.
-        Audio is resampled to the track’s rate and split into RTP-sized frames.
-        """
-        if pcm.ndim == 1:
-            pcm = pcm[:, None]  # mono
-        if pcm.shape[1] != self.channels:
-            if pcm.shape[1] == 2 and self.channels == 1:
-                pcm = (pcm[:, 0:1].astype(np.int32) + pcm[:, 1:2].astype(np.int32)) // 2
-                pcm = pcm.astype(np.int16)
-            elif pcm.shape[1] == 1 and self.channels == 2:
-                pcm = np.repeat(pcm, 2, axis=1)
-            else:
-                # fallback: keep first N channels
-                pcm = pcm[:, : self.channels]
-
-        # Build a single AV frame, resample to target SR/channels
-        src = AudioFrame(format="s16", layout=("mono" if pcm.shape[1] == 1 else "stereo"), samples=int(pcm.shape[0]))
-        src.sample_rate = int(src_rate)
-        # planes[0] expects interleaved s16 bytes
-        src.planes[0].update(pcm.tobytes())
-
-        out_frames: List[AudioFrame] = self._resampler.resample(src) or []
-        if not out_frames:
-            return
-
-        # Join all resampled data into one contiguous int16 buffer
-        out_pcm = b"".join(f.planes[0].to_bytes() for f in out_frames)
-        out = np.frombuffer(out_pcm, dtype=np.int16)
-        if self.channels == 2:
-            out = out.reshape(-1, 2)
-        else:
-            out = out.reshape(-1, 1)
-
-        # Split into RTP frames
-        n = out.shape[0]
-        i = 0
-        while i < n:
-            j = min(n, i + self.frame_len)
-            block = out[i:j]
-            if block.shape[0] < self.frame_len:
-                # pad with silence
-                pad = np.zeros((self.frame_len - block.shape[0], self.channels), dtype=np.int16)
-                block = np.concatenate([block, pad], axis=0)
-            frame = self._audioframe_from_np(block)
-            # Non-blocking put with drop-oldest policy if queue is full
-            if self._queue.full():
-                try:
-                    _ = self._queue.get_nowait()
-                except Exception:
-                    pass
-            await self._queue.put(frame)
-            i = j
-
-    def _audioframe_from_np(self, block: np.ndarray) -> AudioFrame:
-        f = AudioFrame(format="s16", layout=("mono" if self.channels == 1 else "stereo"), samples=int(block.shape[0]))
-        f.sample_rate = self.sample_rate
-        f.time_base = self._time_base
-        f.pts = self._pts
-        self._pts += int(block.shape[0])
-        f.planes[0].update(block.astype(np.int16).tobytes())
-        return f
-
-    def _make_silence_frame(self, samples: int) -> AudioFrame:
-        blk = np.zeros((samples, self.channels), dtype=np.int16)
-        return self._audioframe_from_np(blk)
-
-    def _silence_frame(self) -> AudioFrame:
-        # Recreate with correct pts
-        return self._make_silence_frame(self.frame_len)
+    async def recv(self) -> av.AudioFrame:
+        samples = self.q.pull(self.frame_samples)  # (N, C) int16
+        # PyAV expects ndarray shaped [samples, channels]
+        layout = "mono" if samples.shape[1] == 1 else "stereo"
+        frame = av.AudioFrame.from_ndarray(samples, format="s16", layout=layout)
+        frame.sample_rate = self.q.sr
+        frame.time_base = Fraction(1, self.q.sr)
+        frame.pts = self._pts
+        self._pts += samples.shape[0]
+        return frame
 
 
-# =========================
-# TTS synthesizer (F5-TTS)
-# =========================
-
+# ----------------------
+# F5-TTS wrapper
+# ----------------------
 class F5Synth:
-    """
-    Thin wrapper over F5-TTS Space API (`api.py`), returning int16 numpy PCM at a given sample rate.
-    """
-    def __init__(self, s: Settings):
-        if not _F5_AVAILABLE:
-            raise RuntimeError(
-                "F5-TTS API not available. Ensure `api.py` (F5TTS) is importable. "
-                "Place it alongside this script or install the package used by your Space."
-            )
-        if not s.ref_audio or not Path(s.ref_audio).exists():
-            raise RuntimeError("Set YAP_REF_AUDIO to a valid WAV path.")
-        if not s.ref_text:
-            raise RuntimeError("Set YAP_REF_TEXT to the transcript of your reference audio.")
-
-        self.s = s
-        self.tts = F5TTS(device="cuda" if self._cuda_ok() else "cpu")
-        self.tts.load_ema_model(s.model_name)
-        self.tts.load_vocoder_model(s.vocoder_name)
-
-    def _cuda_ok(self) -> bool:
+    def __init__(self, logger: logging.Logger):
+        self._log = logger
         try:
-            import torch  # noqa: WPS433
-            return torch.cuda.is_available()
-        except Exception:
-            return False
+            from f5_tts.infer.api import F5TTS  # type: ignore
+            from f5_tts.infer.utils_infer import remove_silence_for_generated_wav  # type: ignore
+        except Exception as e:  # pragma: no cover
+            self._log.error("F5-TTS not importable: %s\nInstall SWivid/F5-TTS.", e)
+            raise
+        self.f5 = F5TTS()
+        self._trim = remove_silence_for_generated_wav
 
-    def infer_pcm(self, text: str) -> Tuple[np.ndarray, int]:
-        """
-        Run F5-TTS and return (pcm_int16_mono, sample_rate).
-        """
-        # Use temporary wav output for simplicity/robustness
-        with tempfile.TemporaryDirectory() as td:
-            out_wav = str(Path(td) / "out.wav")
-            self.tts.infer(
-                ref_file=self.s.ref_audio,
-                ref_text=self.s.ref_text,
-                gen_text=text,
-                cfg_strength=self.s.cfg_strength,
-                nfe_step=self.s.nfe_step,
-                sway_sampling_coef=1.0,
-                speed=self.s.speed,
-                target_rms=self.s.target_rms,
-                remove_silence=self.s.remove_silence,
-                cross_fade_duration=max(0.0, self.s.fade_ms / 1000.0),  # helpful on long chunks
-                file_wave=out_wav,
+    def infer(self, ref_audio: str, ref_text: Optional[str], text: str) -> Tuple[np.ndarray, int]:
+        """Return mono float32 wave in [-1,1] and sr."""
+        wav, sr, _meta = self.f5.infer(
+            ref_audio, ref_text, text, file_wave=False, remove_silence=True
+        )
+        w = np.array(wav, dtype=np.float32)
+        if w.ndim == 1:
+            w = w[:, None]
+        return w, int(sr)
+
+
+def apply_rate_pitch(wave_f32: np.ndarray, sr: int, rate: float = 1.0, pitch: float = 0.0) -> Tuple[np.ndarray, int]:
+    """Naive prosody transforms:
+    - rate: time-stretch via resampling (changes duration).
+    - pitch (semitones): simple resample pitch-shift that also alters duration; then resample back to sr.
+    These are lightweight approximations to keep dependencies small.
+    """
+    out = wave_f32
+    cur_sr = sr
+    if abs(pitch) > 1e-3:
+        # shift by semitones: factor = 2^(semitones/12)
+        f = 2.0 ** (pitch / 12.0)
+        out = _resample(out, cur_sr, int(round(cur_sr * f)))
+        cur_sr = int(round(cur_sr * f))
+    if abs(rate - 1.0) > 1e-3:
+        out = _resample(out, cur_sr, int(round(cur_sr * rate)))
+        cur_sr = int(round(cur_sr * rate))
+    if cur_sr != sr:
+        out = _resample(out, cur_sr, sr)
+        cur_sr = sr
+    return out, cur_sr
+
+
+# ----------------------
+# TTS Pipeline (segment → parallel synth → splicer → queue)
+# ----------------------
+class TTSPipeline:
+    def __init__(self, voices: VoiceManager, tts: F5Synth, pcmq: PCMQueue, sr_out: int, ch_out: int, overlap_ms: int, parallel: int, logger: logging.Logger) -> None:
+        self.voices = voices
+        self.tts = tts
+        self.q = pcmq
+        self.sr_out = sr_out
+        self.ch_out = ch_out
+        self.overlap = int(sr_out * overlap_ms / 1000)
+        self._logger = logger
+        self._executor = None
+        self._parallel = max(1, parallel)
+        self._epoch = 0  # cancel token
+
+        # splicer tail carry (last overlap samples)
+        self._carry = np.zeros((0, ch_out), dtype=np.float32)
+        self._lock = asyncio.Lock()
+
+    def _ensure_executor(self):
+        if self._executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._executor = ThreadPoolExecutor(
+                max_workers=self._parallel, thread_name_prefix="tts-worker"
             )
-            sr, pcm = read_wav_int16(out_wav)
-            # Force mono
-            if pcm.ndim == 2 and pcm.shape[1] > 1:
-                pcm = ((pcm[:, 0].astype(np.int32) + pcm[:, 1].astype(np.int32)) // 2).astype(np.int16)
-            return (pcm.astype(np.int16).reshape(-1), sr)
 
+    def cancel_all(self):
+        """Invalidate current generation epoch and clear buffers."""
+        self._epoch += 1
+        self.q.clear()
+        with contextlib.suppress(Exception):
+            self._carry = np.zeros((0, self.ch_out), dtype=np.float32)
 
-def read_wav_int16(path: str) -> Tuple[int, np.ndarray]:
-    """
-    Portable WAV reader (16-bit PCM) without heavy deps. Returns (sample_rate, ndarray[np.int16, shape (n,) or (n, ch)]).
-    """
-    with wave.open(path, "rb") as w:
-        n_channels = w.getnchannels()
-        sampwidth = w.getsampwidth()
-        framerate = w.getframerate()
-        nframes = w.getnframes()
-        data = w.readframes(nframes)
-    if sampwidth != 2:
-        # Convert 8/24/32 to int16 naïvely
-        if sampwidth == 1:
-            arr = np.frombuffer(data, dtype=np.uint8).astype(np.int16)
-            arr = (arr - 128) << 8
-        elif sampwidth == 3:
-            b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3)
-            arr = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
-            arr = (arr.view(np.int32) >> 16).astype(np.int16)
-        else:
-            arr = (np.frombuffer(data, dtype=np.int32) >> 16).astype(np.int16)
-    else:
-        arr = np.frombuffer(data, dtype=np.int16)
-    if n_channels > 1:
-        arr = arr.reshape(-1, n_channels)
-    return framerate, arr
-
-
-# =========================
-# Text chunker & scheduler
-# =========================
-
-_SENT_SPLIT = r"(?<=[\.\!\?\:\;\u3002\uFF01\uFF1F])\s+"  # split on sentence-ish punctuation
-
-
-def chunk_text(text: str, max_chars: int) -> List[str]:
-    text = (text or "").strip()
-    if not text:
-        return []
-    # First quick path if short
-    if len(text) <= max_chars:
-        return [text]
-    # Split into sentences, then pack greedily
-    import re
-    parts = re.split(_SENT_SPLIT, text)
-    chunks: List[str] = []
-    buf: List[str] = []
-    n = 0
-    for p in parts:
-        p = p.strip()
-        if not p:
-            continue
-        if n + len(p) + (1 if n else 0) <= max_chars:
-            buf.append(p)
-            n += len(p) + (1 if n else 0)
-        else:
-            if buf:
-                chunks.append(" ".join(buf))
-            buf = [p]
-            n = len(p)
-    if buf:
-        chunks.append(" ".join(buf))
-    # Safety split for any outsized residuals
-    final: List[str] = []
-    for c in chunks:
-        if len(c) <= max_chars:
-            final.append(c)
-            continue
-        # hard wrap by space
-        words = c.split()
-        cur: List[str] = []
-        nn = 0
-        for w in words:
-            if nn + len(w) + (1 if nn else 0) <= max_chars:
-                cur.append(w)
-                nn += len(w) + (1 if nn else 0)
-            else:
-                final.append(" ".join(cur))
-                cur = [w]; nn = len(w)
-        if cur:
-            final.append(" ".join(cur))
-    return final
-
-
-def apply_crossfade(a: np.ndarray, b: np.ndarray, fade_samples: int) -> np.ndarray:
-    """
-    Crossfade 1D int16 mono arrays (a then b). Returns concatenated array with fade applied.
-    """
-    if fade_samples <= 0 or len(a) == 0 or len(b) == 0:
-        return np.concatenate([a, b])
-    f = min(fade_samples, len(a), len(b))
-    if f <= 0:
-        return np.concatenate([a, b])
-    a_head = a[:-f]
-    a_tail = a[-f:].astype(np.float32)
-    b_head = b[:f].astype(np.float32)
-    b_tail = b[f:]
-    ramp = np.linspace(1.0, 0.0, f, dtype=np.float32)
-    mix = (a_tail * ramp + b_head * (1.0 - ramp))
-    mix = np.clip(mix, -32768, 32767).astype(np.int16)
-    return np.concatenate([a_head, mix, b_tail])
-
-
-class YapSynthesizer:
-    """
-    Schedules chunked F5-TTS synthesis and feeds the YapAudioTrack.
-    Supports streaming begin/end/stop and backpressure-aware queueing.
-    """
-    def __init__(self, s: Settings, track: YapAudioTrack):
-        self.s = s
-        self.track = track
-        self.f5: Optional[F5Synth] = F5Synth(s) if (s.use_f5 and _F5_AVAILABLE) else None
-        if s.use_f5 and not self.f5:
-            raise RuntimeError("YAP_USE_F5=1 but F5 is unavailable.")
-
-        self._tg: Optional[asyncio.TaskGroup] = None
-        self._sem = asyncio.Semaphore(max(1, s.concurrency))
-        self._stream_mode: bool = False
-        self._stream_buf: List[str] = []
-        self._stop_flag = asyncio.Event()
-        self._work: set[asyncio.Task] = set()
-        self._src_sr_cache: Optional[int] = None  # for fade sample calc
-
-    # --- Public commands
-    async def say(self, text: str) -> None:
-        await self.stop(clear_queue=False)  # cancel any in-flight synthesis; keep already buffered frames
-        chunks = chunk_text(text, self.s.chunk_chars)
-        await self._enqueue_chunks(chunks)
-
-    async def begin(self) -> None:
-        self._stream_mode = True
-        self._stream_buf.clear()
-        self._stop_flag.clear()
-
-    async def stream_text(self, fragment: str) -> None:
-        if not self._stream_mode:
-            # permissive: treat as immediate say
-            await self.say(fragment)
-            return
-        self._stream_buf.append(fragment)
-        # opportunistic synthesis of the current buffer (do not wait for end)
-        text = " ".join(self._stream_buf)
-        chunks = chunk_text(text, self.s.chunk_chars)
-        # only synthesize newly formed tail beyond already scheduled size
-        if chunks:
-            # Keep last chunk for potential continuation unless it's already large
-            to_make = chunks[:-1]
-            if len(chunks[-1]) > max(32, self.s.chunk_chars // 2):
-                to_make.append(chunks[-1])
-                self._stream_buf.clear()
-            await self._enqueue_chunks(to_make)
-
-    async def end(self) -> None:
-        if not self._stream_mode:
-            return
-        self._stream_mode = False
-        text = " ".join(self._stream_buf).strip()
-        self._stream_buf.clear()
-        if text:
-            await self._enqueue_chunks(chunk_text(text, self.s.chunk_chars))
-
-    async def stop(self, clear_queue: bool = True) -> None:
-        # cancel in-flight tasks
-        self._stop_flag.set()
-        for t in list(self._work):
-            t.cancel()
-        self._work.clear()
-        # optionally drain audio queue
-        if clear_queue:
-            try:
-                while True:
-                    self.track._queue.get_nowait()
-            except Exception:
-                pass
-        self._stop_flag.clear()
-
-    # --- Internals
-    async def _enqueue_chunks(self, chunks: List[str]) -> None:
+    async def speak_text(self, text: str, speaker: Optional[str], flush_end: bool = True, params_override: Optional[Dict[str, float]] = None) -> None:
+        """Segment and synthesize text with parallel workers; sequential splicing."""
+        chunks = segment_text(text, max_chars=settings.max_chunk_chars)
         if not chunks:
             return
-        # Run in background: each chunk -> synth -> submit frames to track
-        for i, ch in enumerate(chunks):
-            await self._sem.acquire()
-            task = asyncio.create_task(self._synth_and_feed(ch, is_first=(i == 0)))
-            task.add_done_callback(lambda _t: self._sem.release())
-            self._work.add(task)
-            task.add_done_callback(lambda t: self._work.discard(t))
+        await self.speak_chunks(chunks, speaker=speaker, flush_end=flush_end, params_override=params_override)
 
-    async def _synth_and_feed(self, text: str, is_first: bool) -> None:
-        if self._stop_flag.is_set():
-            return
-        # Synthesize with F5
-        assert self.f5, "No F5 synthesizer available."
-        pcm, src_sr = await asyncio.get_running_loop().run_in_executor(None, self.f5.infer_pcm, text)
-        self._src_sr_cache = src_sr
-        # Crossfade with the prior tail if our audio queue has a tail frame set aside.
-        # Since we enqueue RTP-sized frames, do a pre-fade at raw PCM level between chunks.
-        fade_samps = int(max(0, self.s.fade_ms) * src_sr / 1000)
-        if not is_first:
-            # try to pull pending tail from a stash if we had one (not tracked here),
-            # simpler approach: fade with a tiny initial silence to reduce clicks
-            pad = np.zeros(min(fade_samps, 2 * src_sr // 100), dtype=np.int16)
-            pcm = apply_crossfade(pad, pcm, min(len(pad), fade_samps))
-        # Enqueue to track (resampler inside track handles SR)
-        await self.track.enqueue_pcm(pcm, src_rate=src_sr)
+    async def speak_chunks(self, chunks: List[str], speaker: Optional[str], flush_end: bool, params_override: Optional[Dict[str, float]] = None) -> None:
+        self._ensure_executor()
+        epoch = self._epoch
+        v = self.voices.get(speaker)
+        params = dict(v.params)
+        if params_override:
+            params.update(params_override or {})
+
+        loop = asyncio.get_running_loop()
+
+        def _work(chunk_text: str) -> Tuple[np.ndarray, int]:
+            # 1) F5-TTS
+            wave, sr_in = self.tts.infer(v.ref_audio, v.ref_text, chunk_text)
+            # 2) style shaping (rate/pitch) – naive
+            wave, sr_a = apply_rate_pitch(wave, sr_in, float(params.get("rate", 1.0)), float(params.get("pitch", 0.0)))
+            # 3) resample to output sr
+            if sr_a != self.sr_out:
+                wave = _resample(wave, sr_a, self.sr_out)
+            # ensure float32 (N,C)
+            if wave.ndim == 1:
+                wave = wave[:, None]
+            return wave.astype(np.float32, copy=False), self.sr_out
+
+        tasks = [loop.run_in_executor(self._executor, _work, t) for t in chunks]
+
+        # Sequential splicer: await in order, crossfade, push to queue
+        for idx, fut in enumerate(tasks):
+            if epoch != self._epoch:
+                self._logger.info("TTS epoch changed; abandoning remaining chunks.")
+                return
+            try:
+                wave_f32, _ = await fut
+            except Exception as e:
+                self._logger.error("TTS chunk failed: %s", e)
+                continue
+
+            async with self._lock:
+                out = self._splice_with_carry(wave_f32)
+                # push int16
+                self.q.push(float_to_int16(out))
+
+        if flush_end:
+            async with self._lock:
+                if self._carry.shape[0] > 0:
+                    self.q.push(float_to_int16(self._carry))
+                    self._carry = np.zeros((0, self.ch_out), dtype=np.float32)
+
+    def _splice_with_carry(self, cur: np.ndarray) -> np.ndarray:
+        """Crossfade splice using self._carry tail from previous chunk."""
+        # Ensure channel count
+        if cur.ndim == 1:
+            cur = cur[:, None]
+        if cur.shape[1] != self.ch_out:
+            if self.ch_out == 1:
+                cur = cur.mean(axis=1, keepdims=True)
+            else:
+                cur = np.repeat(cur, 2, axis=1)[:, :2]
+        N = self.overlap
+        if N <= 0 or cur.shape[0] < N:
+            # Not enough to crossfade: append to carry (or output prev carry first)
+            if self._carry.shape[0] == 0:
+                # withhold tail for future
+                if cur.shape[0] <= N:
+                    self._carry = np.concatenate([self._carry, cur], axis=0)
+                    return np.zeros((0, self.ch_out), dtype=np.float32)
+            # normal path falls through
+        # If no carry yet: split tail to carry and output head
+        if self._carry.shape[0] == 0:
+            if cur.shape[0] > N:
+                out = cur[:-N, :]
+                self._carry = cur[-N:, :]
+                return out
+            else:
+                # whole chunk becomes carry
+                self._carry = np.concatenate([self._carry, cur], axis=0)
+                return np.zeros((0, self.ch_out), dtype=np.float32)
+
+        # We have carry: crossfade with head of current
+        head = cur[:N, :]
+        rest = cur[N:, :]
+        Lc = self._carry.shape[0]
+        if Lc < N:
+            # left-pad carry with zeros to length N
+            pad = np.zeros((N - Lc, self.ch_out), dtype=np.float32)
+            carry = np.concatenate([pad, self._carry], axis=0)
+        else:
+            carry = self._carry[-N:, :]
+
+        # linear ramps
+        t = np.linspace(0.0, 1.0, N, endpoint=False).astype(np.float32)
+        fade_in = t[:, None]
+        fade_out = (1.0 - t)[:, None]
+        cross = carry * fade_out + head * fade_in
+
+        out = np.concatenate([cross, rest], axis=0)
+
+        # withhold next tail for future
+        if out.shape[0] > N:
+            self._carry = out[-N:, :].copy()
+            return out[:-N, :]
+        else:
+            self._carry = out
+            return np.zeros((0, self.ch_out), dtype=np.float32)
 
 
-# =========================
-# Neko client / RTC wiring
-# =========================
+# ----------------------
+# Chat command parsing
+# ----------------------
+RE_BEGIN = re.compile(r"^/yap:begin\s*$", re.I)
+RE_END = re.compile(r"^/yap:end\s*$", re.I)
+RE_STOP = re.compile(r"^/yap:stop\s*$", re.I)
+RE_ONESHOT = re.compile(r"^/yap\s+(.+)$", re.I)
+RE_VOICE_SET = re.compile(r"^/yap:voice\s+set\b(.*)$", re.I)
+RE_VOICE_ADD = re.compile(r"^/yap:voice\s+add\b(.*)$", re.I)
+RE_VOICE_RELOAD = re.compile(r"^/yap:voice\s+reload\s*$", re.I)
 
+
+def _parse_kv_flags(rest: str) -> Dict[str, str]:
+    """Very small --key value / --key=value parser."""
+    out: Dict[str, str] = {}
+    tokens = re.findall(r"""--([a-zA-Z0-9_-]+)\s*=\s*("[^"]+"|'[^']+'|[^\s]+)|--([a-zA-Z0-9_-]+)\s+("[^"]+"|'[^']+'|[^\s]+)""", rest.strip())
+    for a, b, c, d in tokens:
+        if a:
+            key, val = a.strip().lower(), b.strip()
+        else:
+            key, val = c.strip().lower(), d.strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        out[key] = val
+    return out
+
+
+# ----------------------
+# Neko Yap app
+# ----------------------
 class YapApp:
-    """
-    High-level service: connect WS, establish WebRTC with OUTBOUND audio track,
-    listen to chat commands, drive synthesizer.
-    """
-
-    def __init__(self, s: Settings):
-        self.s = s
+    def __init__(self, settings: Settings, logger: logging.Logger) -> None:
+        self.settings = settings
+        self.log = logger
         self.signaler: Optional[Signaler] = None
         self.pc: Optional[RTCPeerConnection] = None
-        self.audio_track = YapAudioTrack(s.sample_rate, s.channels, s.rtp_frame_ms, s.queue_seconds)
-        self.synth = YapSynthesizer(s, self.audio_track)
-        self.shutdown = asyncio.Event()
         self.session_id: Optional[str] = None
+        self.audio_track: Optional[YAPAudioTrack] = None
+        self.pcmq = PCMQueue(settings.sr, settings.channels, settings.jitter_max_sec, logger)
+        self.stream_mode = False
+        self.stream_asm = StreamAssembler(max_chars=settings.max_chunk_chars)
+        self.current_speaker: Optional[str] = settings.default_speaker
+        self.current_params: Dict[str, float] = {}
+        self.voices = VoiceManager(settings.voices_dir, settings.default_speaker, logger)
+        self.tts = F5Synth(logger)
+        self.pipeline = TTSPipeline(self.voices, self.tts, self.pcmq, settings.sr, settings.channels, settings.overlap_ms, settings.parallel, logger)
+        self._shutdown = asyncio.Event()
 
-    # ---- Main
+    # ---- Connection (REST optional) ----
+    async def _login_if_needed(self) -> str:
+        if self.settings.ws_url:
+            return self.settings.ws_url
+        base = (self.settings.neko_url or "").rstrip("/")
+        if not (base and self.settings.username and self.settings.password):
+            raise RuntimeError("Need YAP_WS or (NEKO_URL, NEKO_USER, NEKO_PASS)")
+        import requests
+        r = requests.post(f"{base}/api/login", json={"username": self.settings.username, "password": self.settings.password}, timeout=10)
+        r.raise_for_status()
+        tok = r.json().get("token")
+        if not tok:
+            raise RuntimeError("Login ok but no token in response.")
+        scheme = "wss" if base.startswith("https") else "ws"
+        host = base.split("://", 1)[-1]
+        ws = f"{scheme}://{host}/api/ws?token={tok}"
+        self.log.info("REST login ok; WS=%s", f"{scheme}://{host}/api/ws?token=***")
+        return ws
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._shutdown(f"signal:{s.name}")))
-        ws_url = await self._resolve_ws()
+
+        def _sig(_signum, _frame=None):
+            self.log.info("Signal received; shutting down…")
+            self._shutdown.set()
+
+        for s in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(Exception):
+                loop.add_signal_handler(s, _sig, s)
+
+        ws_url = await self._login_if_needed()
         self.signaler = Signaler(ws_url)
         await self.signaler.connect()
 
-        # Request media (we provide audio; still request remote audio disabled explicitly)
+        # Request media (audio send on, video disabled)
         await self.signaler.send({"event": "signal/request", "payload": {"video": {"disabled": True}, "audio": {}}})
 
-        # Wait for an offer/provide
-        sigq = self.signaler.broker.queue("signal")
-        offer: Optional[Dict[str, Any]] = None
+        # Wait for offer/provide and set up RTC
+        offer = None
+        ctrl_q = self.signaler.broker.topic_queue("control")
         while not offer:
-            msg = await sigq.get()
-            if msg.get("event") in {"signal/offer", "signal/provide"}:
+            msg = await ctrl_q.get()
+            if msg.get("event") in ("signal/offer", "signal/provide"):
                 offer = msg
 
         await self._setup_rtc(offer)
 
-        # Background consumers
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(self._consume_system(), name="system")
-            tg.create_task(self._consume_signal(), name="signal")
-            tg.create_task(self._consume_chat(), name="chat")
-            await self.shutdown.wait()
-            # TaskGroup will cancel children on exit
+        # consumers
+        try:
+            async with asyncio.TaskGroup() as tg:
+                tg.create_task(self._consume_ice())
+                tg.create_task(self._consume_system())
+                tg.create_task(self._consume_chat())
+                tg.create_task(self._shutdown_watcher())
+        except* asyncio.CancelledError:
+            pass
+        finally:
+            await self._cleanup()
 
-        await self._cleanup()
-
-    async def _shutdown(self, reason: str) -> None:
-        log.info("Shutdown requested: %s", reason)
-        self.shutdown.set()
-
-    async def _resolve_ws(self) -> str:
-        if self.s.ws:
-            return self.s.ws
-        if not (self.s.neko_url and self.s.username and self.s.password):
-            raise RuntimeError("Provide NEKO_WS or (NEKO_URL, NEKO_USER, NEKO_PASS).")
-        import requests  # local-only use
-        base = self.s.neko_url.rstrip("/")
-        r = requests.post(f"{base}/api/login", json={"username": self.s.username, "password": self.s.password}, timeout=12)
-        r.raise_for_status()
-        tok = r.json().get("token")
-        if not tok:
-            raise RuntimeError("Login ok but no token (enable API tokens on server).")
-        scheme = "wss" if base.startswith("https") else "ws"
-        host = base.split("://", 1)[-1]
-        return f"{scheme}://{host}/api/ws?token={tok}"
-
-    # ---- RTC
     async def _setup_rtc(self, offer_msg: Dict[str, Any]) -> None:
         payload = offer_msg.get("payload", offer_msg)
-        # ICE
+        # ICE servers (strict or append env)
+        ice_payload = (
+            payload.get("ice")
+            or payload.get("iceservers")
+            or payload.get("iceServers")
+            or payload.get("ice_servers")
+            or []
+        )
         ice_servers: List[RTCIceServer] = []
-        for srv in payload.get("iceservers", []) or payload.get("iceServers", []) or []:
-            if not isinstance(srv, dict):
-                continue
-            urls = srv.get("urls") or srv.get("url")
-            if not urls:
-                continue
-            ice_servers.append(RTCIceServer(urls=urls, username=srv.get("username"), credential=srv.get("credential")))
-        cfg = RTCConfiguration(iceServers=ice_servers)
+        for srv in ice_payload:
+            if isinstance(srv, dict) and srv.get("urls"):
+                ice_servers.append(RTCIceServer(urls=srv["urls"], username=srv.get("username"), credential=srv.get("credential")))
+        if self.settings.ice_policy != "strict":
+            ice_servers.append(RTCIceServer(urls=[self.settings.stun_url]))
+            if self.settings.turn_url:
+                ice_servers.append(RTCIceServer(urls=[self.settings.turn_url], username=self.settings.turn_user, credential=self.settings.turn_pass))
 
-        pc = RTCPeerConnection(configuration=cfg)
+        cfg = RTCConfiguration(iceServers=ice_servers)
+        pc = RTCPeerConnection(cfg)
         self.pc = pc
 
-        @pc.on("icecandidate")
-        async def on_local_ice(c: RTCIceCandidate) -> None:
-            if not self.signaler:
-                return
-            await self.signaler.send({
-                "event": "signal/candidate",
-                "payload": {"candidate": c.candidate, "sdpMid": c.sdpMid, "sdpMLineIndex": c.sdpMLineIndex},
-            })
-
-        # Add our outbound audio track
+        # Add our audio track
+        self.audio_track = YAPAudioTrack(self.pcmq, self.settings.frame_ms)
         pc.addTrack(self.audio_track)
 
+        @pc.on("icecandidate")
+        async def _on_icand(cand: RTCIceCandidate):
+            if cand:
+                await self.signaler.send({
+                    "event": "signal/candidate",
+                    "payload": {"candidate": cand.candidate, "sdpMid": cand.sdpMid, "sdpMLineIndex": cand.sdpMLineIndex},
+                })
+
         remote_sdp = payload.get("sdp")
-        remote_type = payload.get("type", "offer")
-        await pc.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp, type=remote_type))
+        typ = payload.get("type", "offer")
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp, type=typ))
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
-        if self.signaler:
-            await self.signaler.send({"event": "signal/answer", "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}})
-        log.info("RTC established; outbound audio track active.")
+        await self.signaler.send({"event": "signal/answer", "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}})
+        self.log.info("RTC answer sent; audio track live.")
 
-    async def _consume_signal(self) -> None:
-        assert self.signaler is not None
-        q = self.signaler.broker.queue("signal")
-        try:
-            while not self.shutdown.is_set():
-                try:
-                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
-                except asyncio.TimeoutError:
+    async def _consume_ice(self) -> None:
+        q = self.signaler.broker.topic_queue("ice")
+        while not self._shutdown.is_set():
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            if msg.get("event") == "signal/candidate":
+                pay = msg.get("payload") or {}
+                cand_str = pay.get("candidate")
+                if not cand_str or not self.pc:
                     continue
-                ev = msg.get("event", "")
-                if ev == "signal/candidate":
-                    if not self.pc:
-                        continue
-                    payload = msg.get("payload") or {}
-                    cand = payload.get("candidate")
-                    if not cand:
-                        continue
-                    if cand.startswith("candidate:"):
-                        cand = cand.split(":", 1)[1]
-                    ice = candidate_from_sdp(cand)
-                    ice.sdpMid = payload.get("sdpMid")
-                    sdpMLineIndex = payload.get("sdpMLineIndex")
-                    if isinstance(sdpMLineIndex, str) and sdpMLineIndex.isdigit():
-                        sdpMLineIndex = int(sdpMLineIndex)
-                    ice.sdpMLineIndex = sdpMLineIndex
-                    with contextlib.suppress(Exception):
-                        await self.pc.addIceCandidate(ice)
-                elif ev == "signal/close":
-                    log.info("Remote closed; shutting down.")
-                    await self._shutdown("remote-close")
-                    return
-        except asyncio.CancelledError:
-            return
+                if cand_str.startswith("candidate:"):
+                    cand_str = cand_str.split(":", 1)[1]
+                c = candidate_from_sdp(cand_str)
+                c.sdpMid = pay.get("sdpMid")
+                c.sdpMLineIndex = pay.get("sdpMLineIndex")
+                with contextlib.suppress(Exception):
+                    await self.pc.addIceCandidate(c)
 
     async def _consume_system(self) -> None:
-        assert self.signaler is not None
-        q = self.signaler.broker.queue("system")
-        try:
-            while not self.shutdown.is_set():
-                try:
-                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    continue
-                ev = msg.get("event", "")
-                if ev == "system/init":
-                    payload = msg.get("payload", {})
-                    self.session_id = payload.get("session_id")
-                    log.info("Session id: %s", self.session_id)
-        except asyncio.CancelledError:
-            return
+        q = self.signaler.broker.topic_queue("system")
+        while not self._shutdown.is_set():
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if msg.get("event") == "system/init":
+                payload = msg.get("payload") or {}
+                self.session_id = payload.get("session_id")
 
-    # ---- Chat commands
     async def _consume_chat(self) -> None:
-        assert self.signaler is not None
-        q = self.signaler.broker.queue("chat")
-        try:
-            while not self.shutdown.is_set():
-                try:
-                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    continue
-                ev = msg.get("event", "")
-                payload = msg.get("payload", {})
-                # Normalize content → text
-                text = None
-                if ev == "chat/message":
-                    content = payload.get("content")
-                    if isinstance(content, dict):
-                        text = content.get("text")
-                    if not text:
-                        text = payload.get("text") or payload.get("message")
-                elif ev in {"send/broadcast", "send/unicast"}:
-                    body = payload.get("body")
-                    if isinstance(body, str):
-                        text = body
-                    elif isinstance(body, dict):
-                        text = body.get("text") or body.get("message")
-                if not isinstance(text, str):
-                    continue
-                text = text.strip()
-                # Commands
-                if text.startswith("/yap "):
-                    say = text[5:].strip()
-                    if say:
-                        log.info("YAP say: %s", say)
-                        await self.synth.say(say)
-                        await self._chat_reply("🔊 speaking")
-                elif text == "/yap:begin":
-                    await self.synth.begin()
-                    await self._chat_reply("🟢 yap streaming begun")
-                elif text == "/yap:end":
-                    await self.synth.end()
-                    await self._chat_reply("🔵 yap streaming ended")
-                elif text == "/yap:stop":
-                    await self.synth.stop(clear_queue=True)
-                    await self._chat_reply("⏹️ yap stopped")
-                else:
-                    # In stream mode, treat any non-command as fragment
-                    if self.synth._stream_mode and text and not text.startswith("/"):
-                        await self.synth.stream_text(text)
-        except asyncio.CancelledError:
-            return
+        q = self.signaler.broker.topic_queue("chat")
+        while not self._shutdown.is_set():
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
 
-    async def _chat_reply(self, text: str) -> None:
-        if self.signaler and self.signaler.ws:
-            with contextlib.suppress(Exception):
-                await self.signaler.send({"event": "chat/message", "payload": {"text": text}})
+            # Extract text (plugin shapes)
+            ev = msg.get("event", "")
+            payload = msg.get("payload") or {}
+            text = None
+            if ev == "chat/message":
+                content = payload.get("content")
+                if isinstance(content, dict):
+                    text = content.get("text")
+                if not text:
+                    text = payload.get("text") or payload.get("message")
+            elif ev in ("send/broadcast", "send/unicast"):
+                b = payload.get("body")
+                if isinstance(b, str):
+                    text = b
+                elif isinstance(b, dict):
+                    text = b.get("text") or b.get("message")
+            if not isinstance(text, str):
+                continue
+            text = text.strip()
+            if not text:
+                continue
+
+            # Commands
+            if RE_BEGIN.match(text):
+                self.stream_mode = True
+                self.stream_asm = StreamAssembler(max_chars=self.settings.max_chunk_chars)
+                await self._chat("stream: begin")
+                continue
+            if RE_END.match(text):
+                if self.stream_mode:
+                    chunks = self.stream_asm.flush()
+                    await self._speak_chunks(chunks, flush_end=True)
+                self.stream_mode = False
+                await self._chat("stream: end")
+                continue
+            if RE_STOP.match(text):
+                self.pipeline.cancel_all()
+                await self._chat("stopped / queue flushed")
+                continue
+            if (m := RE_ONESHOT.match(text)):
+                phrase = m.group(1).strip()
+                if phrase:
+                    await self._speak_chunks(segment_text(phrase, self.settings.max_chunk_chars), flush_end=True)
+                continue
+            if (m := RE_VOICE_RELOAD.match(text)):
+                self.voices.reload()
+                await self._chat("voices reloaded")
+                continue
+            if (m := RE_VOICE_ADD.match(text)):
+                rest = m.group(1) or ""
+                flags = _parse_kv_flags(rest)
+                spk = flags.get("spk") or flags.get("speaker")
+                ref = flags.get("ref") or flags.get("ref_audio")
+                rtext = flags.get("ref-text") or flags.get("ref_text")
+                styles = [s.strip() for s in (flags.get("styles", "") or flags.get("style", "")).split(",") if s.strip()]
+                params = {}
+                for k in ("rate", "pitch"):
+                    if k in flags:
+                        try:
+                            params[k] = float(flags[k])
+                        except Exception:
+                            pass
+                if not (spk and ref):
+                    await self._chat('usage: /yap:voice add --spk <id> --ref <wav> [--ref-text "…"] [--styles "a,b"] [--rate 1.0] [--pitch 0.0]')
+                else:
+                    self.voices.add_or_update(spk, ref, rtext, styles, params)
+                    await self._chat(f"voice '{spk}' added/updated")
+                continue
+            if (m := RE_VOICE_SET.match(text)):
+                rest = m.group(1) or ""
+                flags = _parse_kv_flags(rest)
+                if "spk" in flags or "speaker" in flags:
+                    self.current_speaker = flags.get("spk") or flags.get("speaker")
+                # override live params
+                if "rate" in flags:
+                    with contextlib.suppress(Exception):
+                        self.current_params["rate"] = float(flags["rate"])
+                if "pitch" in flags:
+                    with contextlib.suppress(Exception):
+                        self.current_params["pitch"] = float(flags["pitch"])
+                await self._chat(f"voice set: spk={self.current_speaker} params={self.current_params}")
+                continue
+
+            # Stream mode incremental text
+            if self.stream_mode:
+                ready = self.stream_asm.feed(text)
+                if ready:
+                    await self._speak_chunks(ready, flush_end=False)
+
+    async def _speak_chunks(self, chunks: List[str], flush_end: bool) -> None:
+        if not chunks:
+            return
+        # apply current param overrides for this run
+        await self.pipeline.speak_chunks(chunks, speaker=self.current_speaker, flush_end=flush_end, params_override=self.current_params)
+
+    async def _chat(self, text: str) -> None:
+        try:
+            await self.signaler.send({"event": "chat/message", "payload": {"text": f"[yap] {text}"}})
+        except Exception:
+            pass
+
+    async def _shutdown_watcher(self) -> None:
+        await self._shutdown.wait()
+        raise asyncio.CancelledError
 
     async def _cleanup(self) -> None:
+        self.log.info("Cleaning up…")
         with contextlib.suppress(Exception):
-            await self.synth.stop()
-        if self.pc:
-            with contextlib.suppress(Exception):
+            if self.pc:
                 await self.pc.close()
-            self.pc = None
-        if self.signaler:
-            with contextlib.suppress(Exception):
+                self.pc = None
+        with contextlib.suppress(Exception):
+            if self.signaler:
                 await self.signaler.close()
-            self.signaler = None
+                self.signaler = None
+        self.log.info("Yap shutdown complete.")
 
 
-# =========================
-# CLI
-# =========================
-
+# ----------------------
+# CLI / Entry
+# ----------------------
 def parse_args(argv: Optional[List[str]] = None):
     import argparse
 
-    p = argparse.ArgumentParser("yap", description="Neko WebRTC TTS broadcaster using F5-TTS")
-    g_conn = p.add_argument_group("Connection")
-    g_conn.add_argument("--ws", default=os.environ.get("NEKO_WS", ""), help="wss://host/api/ws?token=… (skip REST login)")
-    g_conn.add_argument("--neko-url", default=os.environ.get("NEKO_URL", ""), help="https://host (for REST login)")
-    g_conn.add_argument("--username", default=os.environ.get("NEKO_USER", ""), help="REST username")
-    g_conn.add_argument("--password", default=os.environ.get("NEKO_PASS", ""), help="REST password")
+    p = argparse.ArgumentParser("yap", description="Neko WebRTC TTS broadcaster (F5-TTS → aiortc)")
+    p.add_argument("--ws", default=os.environ.get("YAP_WS", os.environ.get("NEKO_WS", "")), help="Direct WS: wss://host/api/ws?token=…")
+    p.add_argument("--neko-url", default=os.environ.get("NEKO_URL", ""), help="REST base URL (https://host) if --ws not provided")
+    p.add_argument("--username", default=os.environ.get("NEKO_USER", ""), help="REST username")
+    p.add_argument("--password", default=os.environ.get("NEKO_PASS", ""), help="REST password")
 
-    g_tts = p.add_argument_group("F5-TTS")
-    g_tts.add_argument("--ref-audio", default=os.environ.get("YAP_REF_AUDIO", ""), help="Reference WAV path")
-    g_tts.add_argument("--ref-text", default=os.environ.get("YAP_REF_TEXT", ""), help="Reference transcript text")
-    g_tts.add_argument("--model", default=os.environ.get("YAP_MODEL", "F5-TTS"))
-    g_tts.add_argument("--vocoder", default=os.environ.get("YAP_VOCODER", "vocos-mel-24khz"))
-    g_tts.add_argument("--cfg", type=float, default=float(os.environ.get("YAP_CFG", "2.0")))
-    g_tts.add_argument("--steps", type=int, default=int(os.environ.get("YAP_STEPS", "32")))
-    g_tts.add_argument("--speed", type=float, default=float(os.environ.get("YAP_SPEED", "1.0")))
-    g_tts.add_argument("--rms", type=float, default=float(os.environ.get("YAP_RMS", "-20.0")))
-    g_tts.add_argument("--no-remove-silence", dest="remove_silence", action="store_false", help="Disable silence trimming")
-    g_tts.set_defaults(remove_silence=env_bool("YAP_REMOVE_SILENCE", True))
+    p.add_argument("--sr", type=int, default=int(os.environ.get("YAP_SR", "48000")), help="Output sample rate (default 48000)")
+    p.add_argument("--channels", type=int, default=int(os.environ.get("YAP_AUDIO_CHANNELS", "1")), help="1 or 2 (default 1)")
+    p.add_argument("--frame-ms", type=int, default=int(os.environ.get("YAP_FRAME_MS", "20")), help="Frame size ms (default 20)")
+    p.add_argument("--parallel", type=int, default=int(os.environ.get("YAP_PARALLEL", "2")), help="Parallel TTS workers")
+    p.add_argument("--chunk-sec", type=float, default=float(os.environ.get("YAP_CHUNK_TARGET_SEC", "3.0")), help="Target chunk seconds (hint for segmentation)")
+    p.add_argument("--max-chars", type=int, default=int(os.environ.get("YAP_MAX_CHARS", "350")), help="Hard limit per chunk")
+    p.add_argument("--overlap-ms", type=int, default=int(os.environ.get("YAP_OVERLAP_MS", "30")), help="Crossfade overlap")
+    p.add_argument("--jitter-max", type=float, default=float(os.environ.get("YAP_JITTER_MAX_SEC", "6.0")), help="PCM jitter buffer cap (sec)")
 
-    g_audio = p.add_argument_group("Audio")
-    g_audio.add_argument("--sr", type=int, default=int(os.environ.get("YAP_SR", "48000")), help="Output sample rate")
-    g_audio.add_argument("--channels", type=int, default=int(os.environ.get("YAP_CHANNELS", "1")), help="1 or 2")
-    g_audio.add_argument("--frame-ms", type=int, default=int(os.environ.get("YAP_FRAME_MS", "20")), help="RTP frame length (ms)")
-    g_audio.add_argument("--fade-ms", type=int, default=int(os.environ.get("YAP_FADE_MS", "80")), help="Crossfade between chunks (ms)")
+    p.add_argument("--voices-dir", default=os.environ.get("YAP_VOICES_DIR", "./voices"), help="Voice registry directory")
+    p.add_argument("--default-speaker", default=os.environ.get("YAP_SPK_DEFAULT", "default"), help="Default speaker id")
 
-    g_sched = p.add_argument_group("Scheduling")
-    g_sched.add_argument("--chunk-chars", type=int, default=int(os.environ.get("YAP_CHUNK_CHARS", "220")))
-    g_sched.add_argument("--concurrency", type=int, default=int(os.environ.get("YAP_CONCURRENCY", "2")))
-    g_sched.add_argument("--queue-seconds", type=float, default=float(os.environ.get("YAP_QUEUE_SECONDS", "8.0")))
+    p.add_argument("--loglevel", default=os.environ.get("YAP_LOGLEVEL", "INFO"), help="Log level")
+    p.add_argument("--log-format", default=os.environ.get("YAP_LOG_FORMAT", "text"), choices=("text", "json"))
+    p.add_argument("--healthcheck", action="store_true", help="Validate configuration and exit 0/1")
 
-    g_misc = p.add_argument_group("Misc")
-    g_misc.add_argument("--loglevel", default=os.environ.get("YAP_LOGLEVEL", "INFO"))
-    g_misc.add_argument("--log-format", default=os.environ.get("YAP_LOG_FORMAT", "text"))
-    g_misc.add_argument("--seed", type=int, default=int(os.environ["YAP_SEED"]) if os.environ.get("YAP_SEED") else None)
-
-    args = p.parse_args(argv)
-    return args
+    return p.parse_args(argv)
 
 
 def build_settings(args) -> Settings:
-    s = Settings.from_env()
-    # CLI overrides
-    s.ws = args.ws or s.ws
-    s.neko_url = args.neko_url or s.neko_url
-    s.username = args.username or s.username
-    s.password = args.password or s.password
-
-    s.ref_audio = args.ref_audio or s.ref_audio
-    s.ref_text = args.ref_text or s.ref_text
-    s.model_name = args.model or s.model_name
-    s.vocoder_name = args.vocoder or s.vocoder_name
-    s.cfg_strength = args.cfg if args.cfg is not None else s.cfg_strength
-    s.nfe_step = args.steps if args.steps is not None else s.nfe_step
-    s.speed = args.speed if args.speed is not None else s.speed
-    s.target_rms = args.rms if args.rms is not None else s.target_rms
-    s.remove_silence = args.remove_silence
-
-    s.sample_rate = args.sr or s.sample_rate
-    s.channels = args.channels or s.channels
-    s.rtp_frame_ms = args.frame_ms or s.rtp_frame_ms
-    s.fade_ms = args.fade_ms or s.fade_ms
-
-    s.chunk_chars = args.chunk_chars or s.chunk_chars
-    s.concurrency = args.concurrency or s.concurrency
-    s.queue_seconds = args.queue_seconds or s.queue_seconds
-
-    s.loglevel = (args.loglevel or s.loglevel).upper()
-    s.log_format = (args.log_format or s.log_format).lower()
-    s.seed = args.seed if args.seed is not None else s.seed
-
-    # Validate
-    if s.channels not in (1, 2):
-        raise SystemExit("--channels must be 1 or 2")
-    if not s.ws and not (s.neko_url and s.username and s.password):
-        raise SystemExit("Provide --ws or all of --neko-url, --username, --password")
-    if not s.ref_audio or not Path(s.ref_audio).exists():
-        raise SystemExit("Provide --ref-audio (YAP_REF_AUDIO) path to a reference WAV")
-    if not s.ref_text:
-        raise SystemExit("Provide --ref-text (YAP_REF_TEXT) reference transcript")
+    s = Settings(
+        ws_url=args.ws,
+        neko_url=args.neko_url or None,
+        username=args.username or None,
+        password=args.password or None,
+        sr=args.sr,
+        channels=args.channels,
+        frame_ms=args.frame_ms,
+        parallel=args.parallel,
+        chunk_target_sec=args.chunk_sec,
+        max_chunk_chars=args.max_chars,
+        overlap_ms=args.overlap_ms,
+        jitter_max_sec=args.jitter_max,
+        voices_dir=args.voices_dir,
+        default_speaker=args.default_speaker,
+        log_level=args.loglevel,
+        log_format=args.log_format,
+    )
     return s
 
 
-async def amain(argv: Optional[List[str]] = None) -> int:
+async def main_async(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    s = build_settings(args)
-    setup_logging(s)
-    log.info("Starting yap (SR=%d ch=%d frame=%dms model=%s vocoder=%s)",
-             s.sample_rate, s.channels, s.rtp_frame_ms, s.model_name, s.vocoder_name)
-    app = YapApp(s)
+    global settings
+    settings = build_settings(args)
+    logger = setup_logging(settings)
+
+    if args.healthcheck:
+        errs = settings.validate()
+        if errs:
+            for e in errs:
+                print("ERROR:", e, file=sys.stderr)
+            return 1
+        # Optional: existence of voices.json is ensured by VoiceManager.reload()
+        print("ok")
+        return 0
+
+    errs = settings.validate()
+    if errs:
+        for e in errs:
+            logger.error(e)
+        return 2
+
+    app = YapApp(settings, logger)
     try:
         await app.run()
         return 0
+    except KeyboardInterrupt:
+        return 0
     except Exception as e:
-        log.error("Fatal: %s", e, exc_info=True)
-        return 2
+        logger.error("Fatal: %s", e, exc_info=True)
+        return 3
 
 
 def main() -> None:
-    raise SystemExit(asyncio.run(amain()))
+    raise SystemExit(asyncio.run(main_async()))
 
 
 if __name__ == "__main__":

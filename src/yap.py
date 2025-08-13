@@ -8,12 +8,12 @@ What it does
 - Connects to the Neko server (same WS signaling as agent/capture).
 - Adds one outbound WebRTC audio track (aiortc + PyAV).
 - Listens to chat for /yap commands:
-  - /yap <text>           → speak immediately
+  - /yap <text>              → speak immediately
   - /yap:begin ... /yap:end  → streaming mode (incremental chunking)
-  - /yap:stop             → cancel/flush current queue
-  - /yap:voice set ...    → switch active voice/style/params live
-  - /yap:voice add ...    → register a new voice in voices.json
-  - /yap:voice reload     → hot-reload voices.json
+  - /yap:stop                → cancel/flush current queue
+  - /yap:voice set ...       → switch active voice/style/params live
+  - /yap:voice add ...       → register a new voice in voices.json
+  - /yap:voice reload        → hot-reload voices.json
 - Low-latency pipeline: punctuation-aware segmentation → parallel F5-TTS
   workers → crossfade splicer → jitter-buffered WebRTC playout at 48kHz.
 
@@ -49,8 +49,6 @@ import asyncio
 import logging
 import contextlib
 import threading
-import tempfile
-import uuid
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Tuple
@@ -94,7 +92,6 @@ try:
 except Exception:
     try:
         from scipy.signal import resample_poly  # type: ignore
-        from math import gcd
 
         def _resample(wave: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
             global _RESAMPLE_BACKEND
@@ -168,9 +165,7 @@ class Settings:
             errs.append("YAP_AUDIO_CHANNELS must be 1 or 2.")
         if self.frame_ms not in (10, 20, 30, 40, 60):
             errs.append("YAP_FRAME_MS must be typical Opus frame (10/20/30/40/60).")
-        if self.sr != 48000:
-            # aiortc + WebRTC expect 48k; we still allow other but warn
-            pass
+        # WebRTC expects 48k; we allow others but strongly recommend 48k.
         return errs
 
 
@@ -456,7 +451,6 @@ def segment_text(s: str, max_chars: int) -> List[str]:
                 cur = ""
         else:
             cur = cand
-    tail = s[_SENT_SPLIT.sub(lambda m: m.group(0), s).__len__():]  # unused; just to silence linters
     if cur:
         out.append(cur)
     if not out:
@@ -473,19 +467,19 @@ class StreamAssembler:
     def feed(self, s: str) -> List[str]:
         """Feed new text; return list of ready chunks; leave tail in buffer."""
         self.buf += (" " + s.strip()) if self.buf else s.strip()
-        chunks = []
         parts = segment_text(self.buf, self.max_chars)
-        # Keep last piece as tail if buffer likely incomplete (no terminal punctuation)
-        if parts:
-            *ready, last = parts if len(parts) > 1 else ([], parts[0])
-            # heuristic: if buf ends with terminal punctuation, last is also ready
-            if self.buf.strip().endswith((".", "!", "?", ";", ":")):
-                chunks = parts
-                self.buf = ""
-            else:
-                chunks = ready
-                self.buf = last
-        return chunks
+        if not parts:
+            return []
+        if self.buf.strip().endswith((".", "!", "?", ";", ":")):
+            self.buf = ""
+            return parts
+        # keep only the last fragment as tail; emit the rest
+        if len(parts) == 1:
+            self.buf = parts[0]
+            return []
+        *ready, last = parts
+        self.buf = last
+        return ready
 
     def flush(self) -> List[str]:
         parts = segment_text(self.buf, self.max_chars)
@@ -525,7 +519,9 @@ class PCMQueue:
         if pcm_i16.shape[1] != self.ch:
             # mixdown or simple channel duplication
             if self.ch == 1:
-                pcm_i16 = pcm_i16.mean(axis=1, dtype=np.int16)[:, None]
+                # FIX: avoid overflow by using higher dtype for averaging, then cast
+                pcm_i16 = pcm_i16.astype(np.int32, copy=False)
+                pcm_i16 = (pcm_i16.mean(axis=1).astype(np.int16, copy=False))[:, None]
             else:
                 pcm_i16 = np.repeat(pcm_i16, 2, axis=1)[:, :2]
 
@@ -569,7 +565,6 @@ class YAPAudioTrack(MediaStreamTrack):
 
     async def recv(self) -> av.AudioFrame:
         samples = self.q.pull(self.frame_samples)  # (N, C) int16
-        # PyAV expects ndarray shaped [samples, channels]
         layout = "mono" if samples.shape[1] == 1 else "stereo"
         frame = av.AudioFrame.from_ndarray(samples, format="s16", layout=layout)
         frame.sample_rate = self.q.sr
@@ -631,7 +626,18 @@ def apply_rate_pitch(wave_f32: np.ndarray, sr: int, rate: float = 1.0, pitch: fl
 # TTS Pipeline (segment → parallel synth → splicer → queue)
 # ----------------------
 class TTSPipeline:
-    def __init__(self, voices: VoiceManager, tts: F5Synth, pcmq: PCMQueue, sr_out: int, ch_out: int, overlap_ms: int, parallel: int, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        voices: VoiceManager,
+        tts: F5Synth,
+        pcmq: PCMQueue,
+        sr_out: int,
+        ch_out: int,
+        overlap_ms: int,
+        parallel: int,
+        logger: logging.Logger,
+        max_chars: int,
+    ) -> None:
         self.voices = voices
         self.tts = tts
         self.q = pcmq
@@ -642,6 +648,7 @@ class TTSPipeline:
         self._executor = None
         self._parallel = max(1, parallel)
         self._epoch = 0  # cancel token
+        self.max_chars = max_chars
 
         # splicer tail carry (last overlap samples)
         self._carry = np.zeros((0, ch_out), dtype=np.float32)
@@ -661,59 +668,115 @@ class TTSPipeline:
         with contextlib.suppress(Exception):
             self._carry = np.zeros((0, self.ch_out), dtype=np.float32)
 
-    async def speak_text(self, text: str, speaker: Optional[str], flush_end: bool = True, params_override: Optional[Dict[str, float]] = None) -> None:
+    async def speak_text(
+        self,
+        text: str,
+        speaker: Optional[str],
+        flush_end: bool = True,
+        params_override: Optional[Dict[str, float]] = None,
+    ) -> None:
         """Segment and synthesize text with parallel workers; sequential splicing."""
-        chunks = segment_text(text, max_chars=settings.max_chunk_chars)
+        chunks = segment_text(text, max_chars=self.max_chars)
         if not chunks:
             return
-        await self.speak_chunks(chunks, speaker=speaker, flush_end=flush_end, params_override=params_override)
+        await self.speak_chunks(
+            chunks, speaker=speaker, flush_end=flush_end, params_override=params_override
+        )
 
-    async def speak_chunks(self, chunks: List[str], speaker: Optional[str], flush_end: bool, params_override: Optional[Dict[str, float]] = None) -> None:
+    async def speak_chunks(
+        self,
+        chunks: List[str],
+        speaker: Optional[str],
+        flush_end: bool,
+        params_override: Optional[Dict[str, float]] = None,
+    ) -> None:
         self._ensure_executor()
         epoch = self._epoch
         v = self.voices.get(speaker)
-        params = dict(v.params)
-        if params_override:
-            params.update(params_override or {})
-
+        params = {**v.params, **(params_override or {})}
         loop = asyncio.get_running_loop()
 
-        def _work(chunk_text: str) -> Tuple[np.ndarray, int]:
+        def _work(txt: str) -> np.ndarray:
             # 1) F5-TTS
-            wave, sr_in = self.tts.infer(v.ref_audio, v.ref_text, chunk_text)
+            wave, sr_in = self.tts.infer(v.ref_audio, v.ref_text, txt)
+            # small edge fades to avoid clicks
+            wave = self._tiny_fades(wave, sr_in)
             # 2) style shaping (rate/pitch) – naive
-            wave, sr_a = apply_rate_pitch(wave, sr_in, float(params.get("rate", 1.0)), float(params.get("pitch", 0.0)))
+            wave, sr_a = apply_rate_pitch(
+                wave, sr_in, float(params.get("rate", 1.0)), float(params.get("pitch", 0.0))
+            )
             # 3) resample to output sr
             if sr_a != self.sr_out:
                 wave = _resample(wave, sr_a, self.sr_out)
             # ensure float32 (N,C)
             if wave.ndim == 1:
                 wave = wave[:, None]
-            return wave.astype(np.float32, copy=False), self.sr_out
+            return wave.astype(np.float32, copy=False)
 
-        tasks = [loop.run_in_executor(self._executor, _work, t) for t in chunks]
+        # Bounded submission window to avoid runaway memory and allow cancel
+        max_inflight = self._parallel * 2
+        sem = asyncio.Semaphore(max_inflight)
+        pending: Dict[int, asyncio.Future] = {}
+        next_idx = 0
 
-        # Sequential splicer: await in order, crossfade, push to queue
-        for idx, fut in enumerate(tasks):
+        for i, txt in enumerate(chunks):
             if epoch != self._epoch:
-                self._logger.info("TTS epoch changed; abandoning remaining chunks.")
+                return
+            await sem.acquire()
+            fut = loop.run_in_executor(self._executor, _work, txt)
+            pending[i] = fut
+            fut.add_done_callback(lambda _f: sem.release())
+
+            # drain ready results in order
+            while next_idx in pending and pending[next_idx].done():
+                if epoch != self._epoch:
+                    return
+                try:
+                    wave_f32 = await pending.pop(next_idx)
+                except Exception as e:
+                    self._logger.error("TTS chunk failed: %s", e)
+                    next_idx += 1
+                    continue
+                async with self._lock:
+                    out = self._splice_with_carry(wave_f32)
+                    self.q.push(float_to_int16(out))
+                next_idx += 1
+
+        # drain the rest
+        while next_idx in pending:
+            if epoch != self._epoch:
                 return
             try:
-                wave_f32, _ = await fut
+                wave_f32 = await pending.pop(next_idx)
             except Exception as e:
                 self._logger.error("TTS chunk failed: %s", e)
+                next_idx += 1
                 continue
-
             async with self._lock:
                 out = self._splice_with_carry(wave_f32)
-                # push int16
                 self.q.push(float_to_int16(out))
+            next_idx += 1
 
         if flush_end:
             async with self._lock:
-                if self._carry.shape[0] > 0:
+                if self._carry.size:
                     self.q.push(float_to_int16(self._carry))
                     self._carry = np.zeros((0, self.ch_out), dtype=np.float32)
+
+    @staticmethod
+    def _tiny_fades(cur: np.ndarray, sr: int, ms: float = 4.0) -> np.ndarray:
+        """Apply tiny fade in/out to avoid clicks at boundaries."""
+        if cur.ndim == 1:
+            cur = cur[:, None]
+        n = min(cur.shape[0], max(1, int(sr * ms / 1000)))
+        if n <= 1:
+            return cur
+        t = np.linspace(0.0, np.pi / 2, n, endpoint=False, dtype=np.float32)
+        fade_in = np.sin(t)[:, None]
+        fade_out = np.cos(t)[:, None]
+        cur[:n, :] *= fade_in
+        cur[-n:, :] *= fade_out[::-1]
+        return cur
 
     def _splice_with_carry(self, cur: np.ndarray) -> np.ndarray:
         """Crossfade splice using self._carry tail from previous chunk."""
@@ -727,44 +790,37 @@ class TTSPipeline:
                 cur = np.repeat(cur, 2, axis=1)[:, :2]
         N = self.overlap
         if N <= 0 or cur.shape[0] < N:
-            # Not enough to crossfade: append to carry (or output prev carry first)
             if self._carry.shape[0] == 0:
-                # withhold tail for future
                 if cur.shape[0] <= N:
                     self._carry = np.concatenate([self._carry, cur], axis=0)
                     return np.zeros((0, self.ch_out), dtype=np.float32)
-            # normal path falls through
-        # If no carry yet: split tail to carry and output head
+
         if self._carry.shape[0] == 0:
             if cur.shape[0] > N:
                 out = cur[:-N, :]
                 self._carry = cur[-N:, :]
                 return out
             else:
-                # whole chunk becomes carry
                 self._carry = np.concatenate([self._carry, cur], axis=0)
                 return np.zeros((0, self.ch_out), dtype=np.float32)
 
-        # We have carry: crossfade with head of current
         head = cur[:N, :]
         rest = cur[N:, :]
         Lc = self._carry.shape[0]
         if Lc < N:
-            # left-pad carry with zeros to length N
             pad = np.zeros((N - Lc, self.ch_out), dtype=np.float32)
             carry = np.concatenate([pad, self._carry], axis=0)
         else:
             carry = self._carry[-N:, :]
 
-        # linear ramps
-        t = np.linspace(0.0, 1.0, N, endpoint=False).astype(np.float32)
-        fade_in = t[:, None]
-        fade_out = (1.0 - t)[:, None]
+        # Equal-power ramps to avoid level dip at the join
+        t = np.linspace(0.0, np.pi / 2, N, endpoint=False, dtype=np.float32)
+        fade_in = np.sin(t)[:, None]
+        fade_out = np.cos(t)[:, None]
         cross = carry * fade_out + head * fade_in
 
         out = np.concatenate([cross, rest], axis=0)
 
-        # withhold next tail for future
         if out.shape[0] > N:
             self._carry = out[-N:, :].copy()
             return out[:-N, :]
@@ -788,7 +844,10 @@ RE_VOICE_RELOAD = re.compile(r"^/yap:voice\s+reload\s*$", re.I)
 def _parse_kv_flags(rest: str) -> Dict[str, str]:
     """Very small --key value / --key=value parser."""
     out: Dict[str, str] = {}
-    tokens = re.findall(r"""--([a-zA-Z0-9_-]+)\s*=\s*("[^"]+"|'[^']+'|[^\s]+)|--([a-zA-Z0-9_-]+)\s+("[^"]+"|'[^']+'|[^\s]+)""", rest.strip())
+    tokens = re.findall(
+        r"""--([a-zA-Z0-9_-]+)\s*=\s*("[^"]+"|'[^']+'|[^\s]+)|--([a-zA-Z0-9_-]+)\s+("[^"]+"|'[^']+'|[^\s]+)""",
+        rest.strip(),
+    )
     for a, b, c, d in tokens:
         if a:
             key, val = a.strip().lower(), b.strip()
@@ -818,8 +877,21 @@ class YapApp:
         self.current_params: Dict[str, float] = {}
         self.voices = VoiceManager(settings.voices_dir, settings.default_speaker, logger)
         self.tts = F5Synth(logger)
-        self.pipeline = TTSPipeline(self.voices, self.tts, self.pcmq, settings.sr, settings.channels, settings.overlap_ms, settings.parallel, logger)
+        self.pipeline = TTSPipeline(
+            self.voices,
+            self.tts,
+            self.pcmq,
+            settings.sr,
+            settings.channels,
+            settings.overlap_ms,
+            settings.parallel,
+            logger,
+            max_chars=settings.max_chunk_chars,
+        )
         self._shutdown = asyncio.Event()
+        # Idle flush to emit tail when user pauses mid-sentence
+        self._idle_flush_task: Optional[asyncio.Task] = None
+        self._idle_ms = 700
 
     # ---- Connection (REST optional) ----
     async def _login_if_needed(self) -> str:
@@ -829,7 +901,12 @@ class YapApp:
         if not (base and self.settings.username and self.settings.password):
             raise RuntimeError("Need YAP_WS or (NEKO_URL, NEKO_USER, NEKO_PASS)")
         import requests
-        r = requests.post(f"{base}/api/login", json={"username": self.settings.username, "password": self.settings.password}, timeout=10)
+
+        r = requests.post(
+            f"{base}/api/login",
+            json={"username": self.settings.username, "password": self.settings.password},
+            timeout=10,
+        )
         r.raise_for_status()
         tok = r.json().get("token")
         if not tok:
@@ -893,11 +970,15 @@ class YapApp:
         ice_servers: List[RTCIceServer] = []
         for srv in ice_payload:
             if isinstance(srv, dict) and srv.get("urls"):
-                ice_servers.append(RTCIceServer(urls=srv["urls"], username=srv.get("username"), credential=srv.get("credential")))
+                ice_servers.append(
+                    RTCIceServer(urls=srv["urls"], username=srv.get("username"), credential=srv.get("credential"))
+                )
         if self.settings.ice_policy != "strict":
             ice_servers.append(RTCIceServer(urls=[self.settings.stun_url]))
             if self.settings.turn_url:
-                ice_servers.append(RTCIceServer(urls=[self.settings.turn_url], username=self.settings.turn_user, credential=self.settings.turn_pass))
+                ice_servers.append(
+                    RTCIceServer(urls=[self.settings.turn_url], username=self.settings.turn_user, credential=self.settings.turn_pass)
+                )
 
         cfg = RTCConfiguration(iceServers=ice_servers)
         pc = RTCPeerConnection(cfg)
@@ -953,6 +1034,21 @@ class YapApp:
             if msg.get("event") == "system/init":
                 payload = msg.get("payload") or {}
                 self.session_id = payload.get("session_id")
+
+    def _schedule_idle_flush(self):
+        if self._idle_flush_task and not self._idle_flush_task.done():
+            self._idle_flush_task.cancel()
+
+        async def _later():
+            try:
+                await asyncio.sleep(self._idle_ms / 1000)
+                if self.stream_mode:
+                    chunks = self.stream_asm.flush()
+                    await self._speak_chunks(chunks, flush_end=False)
+            except asyncio.CancelledError:
+                pass
+
+        self._idle_flush_task = asyncio.create_task(_later())
 
     async def _consume_chat(self) -> None:
         q = self.signaler.broker.topic_queue("chat")
@@ -1050,12 +1146,17 @@ class YapApp:
                 ready = self.stream_asm.feed(text)
                 if ready:
                     await self._speak_chunks(ready, flush_end=False)
+                self._schedule_idle_flush()
 
     async def _speak_chunks(self, chunks: List[str], flush_end: bool) -> None:
         if not chunks:
             return
-        # apply current param overrides for this run
-        await self.pipeline.speak_chunks(chunks, speaker=self.current_speaker, flush_end=flush_end, params_override=self.current_params)
+        await self.pipeline.speak_chunks(
+            chunks,
+            speaker=self.current_speaker,
+            flush_end=flush_end,
+            params_override=self.current_params,
+        )
 
     async def _chat(self, text: str) -> None:
         try:
@@ -1077,6 +1178,10 @@ class YapApp:
             if self.signaler:
                 await self.signaler.close()
                 self.signaler = None
+        # Ensure worker threads are shutdown cleanly
+        with contextlib.suppress(Exception):
+            if getattr(self.pipeline, "_executor", None):
+                self.pipeline._executor.shutdown(cancel_futures=True)
         self.log.info("Yap shutdown complete.")
 
 
@@ -1135,7 +1240,7 @@ def build_settings(args) -> Settings:
 
 async def main_async(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    global settings
+    global settings  # only for CLI build_settings; not used in pipeline anymore
     settings = build_settings(args)
     logger = setup_logging(settings)
 

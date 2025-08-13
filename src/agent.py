@@ -703,6 +703,13 @@ class NekoAgent:
         self._pending_task: Optional[str] = None
         self._new_task_event: asyncio.Event = asyncio.Event()
 
+        # Control intent/state (online on-demand host behavior)
+        # We only want host control while actively running a task.
+        self._want_control: bool = False
+        self._is_host: bool = False
+        self._is_host_event: asyncio.Event = asyncio.Event()
+        self._last_control_action: float = 0.0
+
         self.session_id: Optional[str] = None
         self.screen_size: Tuple[int,int] = (1280, 720)
 
@@ -739,7 +746,7 @@ class NekoAgent:
             try:
                 await self.signaler.connect_with_backoff()
 
-                # Request media and host on connect
+                # Request media on connect (host control gated by mode)
                 # audio payload must explicitly disable when requested; default is enabled
                 await self.signaler.send({
                     "event": "signal/request",
@@ -748,7 +755,10 @@ class NekoAgent:
                         "audio": ({}) if self.audio else ({"disabled": True}),
                     },
                 })
-                await self.signaler.send({"event": "control/request"})
+                # Offline: request control immediately and keep it until exit.
+                # Online: start hands-off; only request when a task begins.
+                if not self.online:
+                    await self.signaler.send({"event": "control/request"})
 
                 control_q = self.signaler.broker.topic_queue("control")
                 offer_msg = None
@@ -1019,11 +1029,23 @@ class NekoAgent:
                     continue
 
                 if ev == "control/host" and isinstance(payload, dict):
+                    # Update host state and react according to mode/intent.
                     host_id = payload.get("host_id")
-                    has_host = payload.get("has_host")
-                    if (not has_host) or (self.session_id and host_id != self.session_id):
-                        logger.info("Host control lost/changed - re-requesting.")
-                        asyncio.create_task(self.signaler.send({"event": "control/request"}))
+                    has_host = bool(payload.get("has_host"))
+                    was_host = self._is_host
+                    self._is_host = bool(has_host and self.session_id and host_id == self.session_id)
+                    if self._is_host and not was_host:
+                        self._is_host_event.set()
+                    if not self._is_host:
+                        self._is_host_event.clear()
+                    if self.online:
+                        # Online: only act based on intent (on-demand host)
+                        asyncio.create_task(self._maybe_adjust_control())
+                    else:
+                        # Offline: keep current behavior — hold controls
+                        if not self._is_host:
+                            logger.info("Host control lost/changed - re-requesting (offline mode).")
+                            asyncio.create_task(self.signaler.send({"event": "control/request"}))
                     continue
 
                 if ev == "keyboard/map":
@@ -1154,6 +1176,10 @@ class NekoAgent:
                     if self.shutdown.is_set():
                         break
                     await self._send_chat_safe(f"Starting task: {self.nav_task}")
+                    # Online on-demand host: request control at task start
+                    await self._set_control_intent(True)
+                    # Best-effort: wait briefly to become host
+                    await self._wait_until_host(timeout=10.0)
 
                 history: List[Dict[str, Any]] = []
                 step = 0
@@ -1191,6 +1217,8 @@ class NekoAgent:
                 self._is_running_task = False
                 logger.info("Run complete: steps=%d", step)
                 if self.online:
+                    # Release controls while idle between tasks
+                    await self._set_control_intent(False)
                     await self._send_chat_safe(f"Completed task: {self.nav_task} (steps={step}).")
                     # Rotate to any queued task or clear and wait again
                     if self._pending_task:
@@ -1224,6 +1252,51 @@ class NekoAgent:
                 await self.signaler.send({"event": "chat/message", "payload": {"text": text}})
         except Exception:
             logger.debug("Failed to send chat message", exc_info=True)
+
+    # --- Control helpers (on-demand host in online mode)
+    async def _set_control_intent(self, want: bool) -> None:
+        """Set whether we want host control and adjust accordingly.
+
+        In online mode, we only want host while actively running a task.
+        This is idempotent and defers to `_maybe_adjust_control()` which
+        throttles actual WS traffic.
+        """
+        self._want_control = bool(want)
+        await self._maybe_adjust_control()
+
+    async def _maybe_adjust_control(self) -> None:
+        """Send control/request or control/release based on intent/state.
+
+        Throttles to avoid flooding the server if host state flaps.
+        """
+        now = time.monotonic()
+        if now - self._last_control_action < 0.5:
+            return
+        self._last_control_action = now
+
+        try:
+            if self._want_control and not self._is_host:
+                await self.signaler.send({"event": "control/request"})
+            elif (not self._want_control) and self._is_host:
+                await self.signaler.send({"event": "control/release"})
+        except Exception:
+            # Non-fatal; we may retry on next state change or intent flip
+            logger.debug("Adjust control failed (ignored)", exc_info=True)
+
+    async def _wait_until_host(self, timeout: float = 10.0) -> bool:
+        """Wait until we become host, up to `timeout` seconds.
+
+        Returns True if host; False if timeout or lost.
+        """
+        if self._is_host:
+            return True
+        try:
+            async with asyncio.timeout(float(timeout)):
+                await self._is_host_event.wait()
+            return True
+        except asyncio.TimeoutError:
+            await self._send_chat_safe("Still waiting for host control…")
+            return self._is_host
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
         try:

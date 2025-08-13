@@ -70,6 +70,17 @@ from aiortc.sdp import candidate_from_sdp
 # Fail fast on truncated images
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 
+# Safe module-level logger (handlers/level are set in setup_logging())
+logger = logging.getLogger("neko_agent")
+
+# ----------------------
+# Constants (for backward compatibility with default parameters)
+# ----------------------
+MAX_STEPS = 8
+REFINEMENT_STEPS = 5
+DEFAULT_METRIC_PORT = 9000
+AUDIO_DEFAULT = True
+
 # ----------------------
 # Configuration Settings
 # ----------------------
@@ -949,13 +960,15 @@ class WebRTCFrameSource(FrameSource):
     for retrieval. It includes frame filtering and error handling.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: Settings, logger: logging.Logger) -> None:
         """Initialize the WebRTC frame source."""
         self.image: Optional[Image.Image] = None
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
         self.first_frame = asyncio.Event()
         self._running = False
+        self.settings = settings
+        self.logger = logger
 
     async def start(self, *args: Any) -> None:
         """Start reading frames from a VideoStreamTrack.
@@ -1195,10 +1208,13 @@ class NekoAgent:
         ws_url: str,
         nav_task: str,
         nav_mode: str,
-        max_steps: int = MAX_STEPS,
-        refinement_steps: int = REFINEMENT_STEPS,
-        metrics_port: int = DEFAULT_METRIC_PORT,
-        audio: bool = AUDIO_DEFAULT,
+        *,
+        settings: Settings,
+        logger: logging.Logger,
+        max_steps: Optional[int] = None,
+        refinement_steps: Optional[int] = None,
+        metrics_port: Optional[int] = None,  # kept for compatibility (not used)
+        audio: Optional[bool] = None,
         online: bool = False,
     ):
         """Initialize the Neko agent.
@@ -1230,13 +1246,15 @@ class NekoAgent:
         # wait for chat-provided tasks instead.
         self.nav_task = nav_task if not online else ""
         self.nav_mode = nav_mode
-        self.max_steps = max_steps
-        self.refinement_steps = refinement_steps
-        self.audio = audio
+        self.settings = settings
+        self.logger = logger
+        self.max_steps = settings.max_steps if max_steps is None else max_steps
+        self.refinement_steps = settings.refinement_steps if refinement_steps is None else refinement_steps
+        self.audio = settings.audio_default if audio is None else audio
         self.online = online
         self.model = model
         self.processor = processor
-        self.run_id = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
+        self.run_id = settings.run_id or str(uuid.uuid4())[:8]
         self.pc: Optional[RTCPeerConnection] = None
         self.shutdown = asyncio.Event()
         self.is_lite = False
@@ -1262,15 +1280,9 @@ class NekoAgent:
             _APP=self.nav_mode,
             _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode],
         )
-        # Start Prometheus metrics server and keep handles for clean shutdown
-        try:
-            ret = start_http_server(metrics_port)
-            if isinstance(ret, tuple) and len(ret) == 2:
-                self._metrics_server, self._metrics_thread = ret
-            else:
-                self._metrics_server, self._metrics_thread = ret, None
-        except Exception:
-            self._metrics_server, self._metrics_thread = None, None
+        
+        # Metrics server is started in main(); just placeholders here.
+        self._metrics_server, self._metrics_thread = None, None
 
     async def run(self) -> None:
         """Main execution loop that handles connection, reconnection, and task processing.
@@ -1430,7 +1442,7 @@ class NekoAgent:
         config = RTCConfiguration(iceServers=ice_servers)
         pc = RTCPeerConnection(config)
         self.pc = pc
-        self.frame_source = WebRTCFrameSource()
+        self.frame_source = WebRTCFrameSource(self.settings, self.logger)
 
         @pc.on("iceconnectionstatechange")
         def _on_ics():
@@ -1994,7 +2006,10 @@ class NekoAgent:
                 content.append({"type": "text", "text": f"Action history: {json.dumps(history)}"})
             content.append({
                 "type": "image", "image": current_img,
-                "size": {"shortest_edge": SIZE_SHORTEST_EDGE, "longest_edge": SIZE_LONGEST_EDGE}
+                "size": {
+                    "shortest_edge": self.settings.size_shortest_edge,
+                    "longest_edge": self.settings.size_longest_edge
+                }
             })
             msgs = [{"role": "user", "content": content}]
             text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
@@ -2521,7 +2536,7 @@ async def main() -> None:
                 print(f"  - {error}", file=sys.stderr)
             sys.exit(1)
         else:
-            print("Configuration validation passed")
+            print("ok")
             sys.exit(0)
     
     # Setup logging

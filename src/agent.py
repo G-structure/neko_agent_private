@@ -1,29 +1,17 @@
 #!/usr/bin/env python3
 """
-agent.py — Production-ready ShowUI-2B Neko v3 WebRTC GUI agent.
+agent.py - Production-ready ShowUI-2B Neko v3 WebRTC GUI agent with deterministic shutdown.
 
-This agent connects to a Neko v3 server, performs the *correct* WebRTC
-signaling handshake so that control events are accepted, receives screen
-frames (WebRTC or "lite" WS base64), runs a VLM to decide actions, and
-emits Neko control events (move/click/keys/scroll/etc).
-
-Hardenings brought over from the production manual CLI:
-
-- Quiet underlying library DEBUG noise (websockets, aiortc).
-- Robust REST login to acquire a WebSocket token when needed.
-- Proper heartbeat handling: reply `client/heartbeat` to `system/heartbeat`.
-- Dynamic keyboard map learning via `keyboard/map` (accepts both payload shapes).
-- Auto re-request host control if it is lost or given to another user.
-- Strict ICE mapping from server payload (use only urls/username/credential).
-- Correct candidate parsing (accept "candidate:..." and str/int sdpMLineIndex).
-- Safe async task lifecycle and reconnection with cleanup.
-- Align control protocol details (e.g., `control/scroll` uses delta_x/delta_y).
-- Routes and logs `error/...` events.
-- **Buffered early ICE**: candidates arriving before SRD are captured and applied post-SRD.
-- **Backoff jitter**: randomized delay added to exponential reconnects to avoid thundering herd.
-
-Environment flags used by this agent are compatible with prior versions
-but this file should be considered the new canonical production agent.
+Highlights (Python 3.11+ / 3.13-ready):
+- TaskGroup lifecycle: all child tasks cancelled/awaited for prompt exit.
+- WebSocket client: tidy read/send loops; await close() and wait_closed() when available.
+- aiortc teardown: stop receivers/transceivers & tracks before RTCPeerConnection.close().
+- Early ICE handling: buffer remote ICE candidates before SRD, then apply after SRD.
+- Lite mode (WS-video): nav loop stops promptly when WS disconnects.
+- Executor shutdown: wait + cancel_futures to prevent lingering threads.
+- Optional RTCP keepalive (NEKO_RTCP_KEEPALIVE=1) to stabilize some NAT/TURN links.
+- Prometheus metrics server started once and shut down cleanly.
+- Optional hard-exit guard (NEKO_FORCE_EXIT_GUARD_MS>0) to terminate if non-daemon threads linger.
 
 """
 
@@ -44,17 +32,15 @@ import tempfile
 import asyncio
 import logging
 import contextlib
-import multiprocessing
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple, Set
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from abc import ABC, abstractmethod
 
 # --- third-party
 import torch
 import requests
 import websockets
-from abc import ABC, abstractmethod
 from PIL import Image, ImageFile, ImageDraw, ImageFont
 from prometheus_client import start_http_server, Counter, Histogram
 from transformers import Qwen2VLForConditionalGeneration, AutoProcessor
@@ -67,6 +53,7 @@ from aiortc import (
     RTCSessionDescription,
     RTCIceCandidate,
     VideoStreamTrack,
+    MediaStreamError,  # clean end-of-stream signal
 )
 from aiortc.sdp import candidate_from_sdp
 
@@ -76,7 +63,6 @@ ImageFile.LOAD_TRUNCATED_IMAGES = False
 # ----------------------
 # Configuration / ENV
 # ----------------------
-MODEL_KEY            = os.environ.get("MODEL_KEY", "showui-2b")
 REPO_ID              = os.environ.get("REPO_ID", "showlab/ShowUI-2B")
 SIZE_SHORTEST_EDGE   = int(os.environ.get("SIZE_SHORTEST_EDGE", 224))
 SIZE_LONGEST_EDGE    = int(os.environ.get("SIZE_LONGEST_EDGE", 1344))
@@ -87,16 +73,22 @@ AUDIO_DEFAULT        = bool(int(os.environ.get("NEKO_AUDIO", "1")))
 FRAME_SAVE_PATH      = os.environ.get("FRAME_SAVE_PATH", None)
 CLICK_SAVE_PATH      = os.environ.get("CLICK_SAVE_PATH", None)
 OFFLOAD_FOLDER       = os.environ.get("OFFLOAD_FOLDER", "./offload")
-REFINEMENT_STEPS     = int(os.environ.get("REFINEMENT_STEPS", "3"))
+REFINEMENT_STEPS     = int(os.environ.get("REFINEMENT_STEPS", "5"))
 NEKO_LOGFILE         = os.environ.get("NEKO_LOGFILE", None)
 NEKO_LOGLEVEL        = os.environ.get("NEKO_LOGLEVEL", "INFO")
 
-# Whether to append default STUN/TURN (legacy behavior); if "strict" we only use server ICE.
-NEKO_ICE_POLICY      = os.environ.get("NEKO_ICE_POLICY", "strict")  # "strict" | "all"
+NEKO_ICE_POLICY      = os.environ.get("NEKO_ICE_POLICY", "strict")  # "strict" or "all"
 NEKO_STUN_URL        = os.environ.get("NEKO_STUN_URL", "stun:stun.l.google.com:19302")
 NEKO_TURN_URL        = os.environ.get("NEKO_TURN_URL")
 NEKO_TURN_USER       = os.environ.get("NEKO_TURN_USER")
 NEKO_TURN_PASS       = os.environ.get("NEKO_TURN_PASS")
+
+# Optional periodic RTCP keepalive (helps some NAT/TURN deployments). 0=off, 1=on.
+NEKO_RTCP_KEEPALIVE  = bool(int(os.environ.get("NEKO_RTCP_KEEPALIVE", "0")))
+# Optional hard-exit guard delay after cleanup (milliseconds). 0 disables.
+FORCE_EXIT_GUARD_MS  = int(os.environ.get("NEKO_FORCE_EXIT_GUARD_MS", "0"))
+# How many initial jittery frames to ignore after we start receiving
+NEKO_SKIP_INITIAL_FRAMES = int(os.environ.get("NEKO_SKIP_INITIAL_FRAMES", "5"))
 
 # ----------------------
 # Logging
@@ -266,22 +258,37 @@ def save_atomic(img: Image.Image, path: str) -> None:
             os.unlink(tmp_path)
         raise
 
-def frame_to_pil_image(frame: VideoStreamTrack) -> Image.Image:
+# ----------------------
+# Image conversion — robust fallback
+# ----------------------
+def frame_to_pil_image(frame: Any) -> Image.Image:
+    """
+    Convert an av.VideoFrame to a PIL Image robustly.
+    Prefer .to_image(); if it fails (common with lossy VP8/9), fall back to
+    .to_ndarray('rgb24') + Image.fromarray.
+    """
     try:
-        img = frame.to_image()
-        w,h = img.size
+        img = frame.to_image()  # uses Pillow internally
+        w, h = img.size
         if w <= 0 or h <= 0:
             raise ValueError(f"Invalid image dimensions: {w}x{h}")
         rgb = img.convert("RGB").copy()
-        if rgb.size != (w,h):
-            raise ValueError(f"Image size changed during conversion: {img.size}->{rgb.size}")
-        if FRAME_SAVE_PATH:
-            with contextlib.suppress(Exception):
-                save_atomic(rgb, FRAME_SAVE_PATH)
-        return rgb
-    except Exception as e:
-        logger.error("Frame conversion failed: %s", e)
-        raise
+    except Exception as e1:
+        try:
+            arr = frame.to_ndarray(format="rgb24")
+            if getattr(arr, "size", 0) == 0:
+                raise ValueError("Empty ndarray from frame")
+            rgb = Image.fromarray(arr, "RGB")
+            w, h = rgb.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid ndarray image dimensions: {w}x{h}")
+            logger.debug("Recovered frame via to_ndarray fallback after to_image error: %r", e1)
+        except Exception as e2:
+            raise RuntimeError(f"frame->image failed: to_image={e1!r}; to_ndarray={e2!r}")
+    if FRAME_SAVE_PATH:
+        with contextlib.suppress(Exception):
+            save_atomic(rgb, FRAME_SAVE_PATH)
+    return rgb
 
 def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> Image.Image:
     out = img.copy()
@@ -305,11 +312,12 @@ def draw_action_markers(img: Image.Image, action: Dict[str, Any], step: int) -> 
         d.line([x, y-r-5, x, y+r+5], fill=(255,0,0), width=2)
 
     label = f"Step {step}: {action_type}" + (f" '{value}'" if value else "")
-    if font:
+    if 'font' in locals() and font:
         bbox = d.textbbox((0,0), label, font=font)
         tw,th = bbox[2]-bbox[0], bbox[3]-bbox[1]
     else:
         tw,th = len(label)*8, 16
+        font = None
     d.rectangle([10,10, 10+tw+10, 10+th+10], fill=(0,0,0,128))
     d.text((15,15), label, fill=(255,255,255), font=font if font else None)
     return out
@@ -328,7 +336,6 @@ def safe_parse_action(output_text: str, nav_mode: str="web") -> Optional[Dict[st
             parse_errors.inc()
             return None
 
-    # Handle case where model returns multiple actions (tuple/list)
     if isinstance(act, (tuple, list)) and len(act) > 0:
         logger.info("Model returned multiple actions, using first one: %r", act)
         act = act[0]
@@ -381,12 +388,10 @@ class Broker:
 
     def publish(self, msg: Dict[str, Any]) -> None:
         ev = msg.get("event","")
-        # Match request/response if used
         if (rid := msg.get("reply_to")) and (fut := self.waiters.pop(rid, None)):
             if not fut.done():
                 fut.set_result(msg)
             return
-        # Route major prefixes
         if ev.startswith("signal/"):
             if ev == "signal/video":
                 self.topic_latest("video").set(msg)
@@ -406,12 +411,11 @@ class Broker:
 class Signaler:
     def __init__(self, url: str, **wsopts):
         self.url = url
-        # Configure WebSocket with longer timeouts to handle model inference delays
         self.wsopts = dict(
-            ping_interval=30,      # Send pings every 30s (less frequent than server's 10s heartbeat)
-            ping_timeout=60,       # Wait up to 60s for pong response
-            max_queue=1024,        # Larger queue to handle burst messages
-            max_size=10_000_000,   # 10MB max message size
+            ping_interval=30,
+            ping_timeout=60,
+            max_queue=1024,
+            max_size=10_000_000,
             **wsopts
         )
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
@@ -421,12 +425,10 @@ class Signaler:
         self._closed = asyncio.Event()
 
     async def connect_with_backoff(self):
-        """Connect with exponential backoff + jitter."""
         backoff = 1
         while not self._closed.is_set():
             try:
                 self.ws = await websockets.connect(self.url, **self.wsopts)
-                # Mask sensitive tokens in the URL when logging
                 try:
                     parsed = urlparse(self.url)
                     qs = parse_qs(parsed.query)
@@ -435,14 +437,13 @@ class Signaler:
                     safe_q = urlencode(qs, doseq=True)
                     safe_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, safe_q, parsed.fragment))
                 except Exception:
-                    safe_url = parsed.netloc if 'parsed' in locals() else "(masked)"
+                    safe_url = self.url
                 logger.info("WebSocket connected: %s", safe_url)
                 self._tasks.add(asyncio.create_task(self._read_loop(), name="ws-read"))
                 self._tasks.add(asyncio.create_task(self._send_loop(), name="ws-send"))
                 self._closed.clear()
                 return self
             except Exception as e:
-                # ---- Regression fix: add small random jitter to avoid sync retries
                 jitter = random.uniform(0, max(0.25, backoff * 0.25))
                 delay = min(backoff + jitter, 30)
                 logger.error("WS connect error: %s - retrying in %.2fs", e, delay)
@@ -455,9 +456,15 @@ class Signaler:
             if not t.done():
                 t.cancel()
         self._tasks.clear()
-        if self.ws and self.ws.open:
-            with contextlib.suppress(Exception):
+        if self.ws:
+            try:
                 await self.ws.close()
+                if hasattr(self.ws, "wait_closed"):
+                    await self.ws.wait_closed()
+            except Exception:
+                pass
+            finally:
+                self.ws = None
 
     async def _read_loop(self):
         try:
@@ -482,12 +489,7 @@ class Signaler:
                 try:
                     await self.ws.send(json.dumps(msg))
                 except websockets.ConnectionClosed:
-                    logger.warning("Send failed: WS closed. Dropping current message and exiting send loop.")
-                    # Avoid deadlock by not awaiting if queue is full; drop if necessary
-                    try:
-                        self._sendq.put_nowait(msg)
-                    except asyncio.QueueFull:
-                        logger.debug("Send queue full; dropping message after WS close")
+                    logger.warning("Send failed: WS closed - exiting send loop.")
                     break
         except asyncio.CancelledError:
             logger.info("WS send loop cancelled")
@@ -514,34 +516,39 @@ class WebRTCFrameSource(FrameSource):
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
         self.first_frame = asyncio.Event()
+        self._running = False
 
     async def start(self, *args: Any) -> None:
         if not args:
             raise ValueError("WebRTCFrameSource.start(): need VideoStreamTrack")
         track = args[0]
         await self.stop()
+        self._running = True
         self.task = asyncio.create_task(self._reader(track))
 
     async def stop(self) -> None:
-        if self.task:
+        self._running = False
+        if self.task and not self.task.done():
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
-            self.task = None
+        self.task = None
         async with self.lock:
             self.image = None
+            self.first_frame.clear()
 
     async def _reader(self, track: VideoStreamTrack) -> None:
         frame_count = 0
-        skip_initial = 3
+        skip_initial = NEKO_SKIP_INITIAL_FRAMES
+        last_warn = 0.0  # throttle warning spam
         try:
-            while True:
+            while self._running:
                 try:
                     frame = await track.recv()
                     frame_count += 1
                     if frame_count <= skip_initial:
                         continue
-                    if not hasattr(frame, "to_image"):
+                    if not hasattr(frame, "to_image") and not hasattr(frame, "to_ndarray"):
                         continue
                     img = frame_to_pil_image(frame)
                     w,h = img.size
@@ -552,8 +559,14 @@ class WebRTCFrameSource(FrameSource):
                         if not self.first_frame.is_set():
                             self.first_frame.set()
                     frames_received.inc()
+                except MediaStreamError:
+                    # Remote track ended / PC closed: exit cleanly
+                    break
                 except Exception as e:
-                    logger.warning("Frame process failed (continuing): %s", e)
+                    now = time.monotonic()
+                    if now - last_warn > 1.0:
+                        logger.warning("Frame process failed (continuing): %r", e)
+                        last_warn = now
                     continue
         except asyncio.CancelledError:
             pass
@@ -562,9 +575,6 @@ class WebRTCFrameSource(FrameSource):
 
     async def get(self) -> Optional[Image.Image]:
         async with self.lock:
-            # Return None if connection is closed to prevent broken state
-            if hasattr(self, 'signaler') and hasattr(self.signaler, '_closed') and self.signaler._closed.is_set():
-                return None
             return self.image.copy() if self.image else None
 
 class LiteFrameSource(FrameSource):
@@ -596,8 +606,11 @@ class LiteFrameSource(FrameSource):
     async def _run(self) -> None:
         ch = self.signaler.broker.topic_latest("video")
         try:
-            while self._running and self.signaler.ws:
-                msg = await ch.get()
+            while self._running and not self.signaler._closed.is_set():
+                try:
+                    msg = await asyncio.wait_for(ch.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 if msg.get("event") != "signal/video":
                     continue
                 data = msg.get("data")
@@ -615,7 +628,7 @@ class LiteFrameSource(FrameSource):
                         self.first_frame.set()
                 frames_received.inc()
         except asyncio.CancelledError:
-            pass
+            return
         except Exception as e:
             logger.warning("LiteFrameSource consumer exiting: %s", e)
 
@@ -641,7 +654,6 @@ class LiteFrameSource(FrameSource):
 
     async def get(self) -> Optional[Image.Image]:
         async with self._lock:
-            # Return None if connection is closed to prevent broken state
             if self.signaler._closed.is_set():
                 return None
             return self.image.copy() if self.image else None
@@ -677,12 +689,10 @@ class NekoAgent:
         self.run_id = os.environ.get("NEKO_RUN_ID") or str(uuid.uuid4())[:8]
         self.pc: Optional[RTCPeerConnection] = None
         self.shutdown = asyncio.Event()
-        # Avoid storing event loop; acquire where needed
         self.is_lite = False
         self._tg: Optional[asyncio.TaskGroup] = None
         self._current_inference_task: Optional[asyncio.Future] = None
 
-        # server/session awareness
         self.session_id: Optional[str] = None
         self.screen_size: Tuple[int,int] = (1280, 720)
 
@@ -690,27 +700,29 @@ class NekoAgent:
             _APP=self.nav_mode,
             _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode],
         )
-        # Start Prometheus metrics server and keep a handle for clean shutdown
+        # Start Prometheus metrics server and keep handles for clean shutdown
         try:
-            self._metrics_server = start_http_server(metrics_port)
+            ret = start_http_server(metrics_port)
+            if isinstance(ret, tuple) and len(ret) == 2:
+                self._metrics_server, self._metrics_thread = ret
+            else:
+                self._metrics_server, self._metrics_thread = ret, None
         except Exception:
-            # Older prometheus-client may return None or raise; continue without metrics handle
-            self._metrics_server = None
-
+            self._metrics_server, self._metrics_thread = None, None
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
 
         def signal_handler(signum, frame=None):
             sig_name = signal.Signals(signum).name
-            logger.info("🛑 Received %s signal - initiating clean shutdown...", sig_name)
+            logger.info("Received %s - initiating clean shutdown...", sig_name)
             self.shutdown.set()
-            # Cancel inference if it's running
-            if hasattr(self, '_current_inference_task') and self._current_inference_task:
+            if getattr(self, "_current_inference_task", None):
                 self._current_inference_task.cancel()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, signal_handler, sig)
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, signal_handler, sig)
 
         while not self.shutdown.is_set():
             reconnects.inc()
@@ -722,7 +734,6 @@ class NekoAgent:
                 await self.signaler.send({"event": "control/request"})
                 await self.signaler.send({"event": "session/watch", "payload": {"id": "main"}})
 
-                # Wait for offer/provide message before starting consumers and main loop
                 control_q = self.signaler.broker.topic_queue("control")
                 offer_msg = None
                 while not offer_msg:
@@ -730,18 +741,14 @@ class NekoAgent:
                     if msg.get("event") in ("signal/offer", "signal/provide"):
                         offer_msg = msg
 
-                # Setup media with the offer message
                 await self._setup_media(offer_msg)
 
-                # Now start consumers and main loop
                 try:
-                    # Use TaskGroup (Python 3.11+; optimized for 3.13)
                     async with asyncio.TaskGroup() as tg:
                         self._tg = tg
-                        # Watcher to cancel the group on shutdown
                         tg.create_task(self._shutdown_watcher(), name="shutdown-watcher")
-                        tg.create_task(self._consume_system_topic())   # heartbeat, keyboard map, host, screen size
-                        tg.create_task(self._consume_chat_topic())     # updates to nav task
+                        tg.create_task(self._consume_system_topic())
+                        tg.create_task(self._consume_chat_topic())
                         if not self.is_lite:
                             tg.create_task(self._consume_ice_topic())
                             tg.create_task(self._consume_control_topic())
@@ -749,69 +756,47 @@ class NekoAgent:
                             tg.create_task(self._consume_video_lite_topic())
                         tg.create_task(self._main_loop())
                 except asyncio.CancelledError:
-                    logger.info("🚫 Task group cancelled - cleaning up")
+                    logger.info("Task group cancelled - cleaning up")
                 except Exception as e:
-                    logger.error("❌ Task group error: %s", e, exc_info=True)
+                    logger.error("Task group error: %s", e, exc_info=True)
 
             except Exception as e:
                 logger.error("Connect/RTC error: %s", e, exc_info=True)
             finally:
                 await self._cleanup()
                 if not self.shutdown.is_set():
-                    logger.info("Disconnected — attempting to reconnect shortly.")
+                    logger.info("Disconnected - attempting to reconnect shortly.")
                     await asyncio.sleep(0.5)
                 else:
-                    logger.info("Shutdown requested — exiting reconnection loop.")
+                    logger.info("Shutdown requested - exiting reconnection loop.")
                     break
 
     # --- Media / Signaling
     async def _setup_media(self, offer_msg: Optional[Dict[str, Any]] = None) -> None:
+        # Early ICE buffering to avoid addIceCandidate-before-SRD race
+        early_ice_payloads: List[Dict[str, Any]] = []
+        ice_q = self.signaler.broker.topic_queue("ice")
+        buffer_running = True
+
+        async def _buffer_ice():
+            while buffer_running:
+                try:
+                    msg = await ice_q.get()
+                    if msg.get("event") == "signal/candidate":
+                        early_ice_payloads.append(msg.get("payload") or {})
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    break
+
+        buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
+
         if offer_msg is None:
             control_q = self.signaler.broker.topic_queue("control")
-
-            # ---- Regression fix: buffer any ICE candidates that might arrive early
-            early_ice_payloads: List[Dict[str, Any]] = []
-            ice_q = self.signaler.broker.topic_queue("ice")
-            buffer_running = True
-
-            async def _buffer_ice():
-                # Collect ICE messages until we stop buffering after SRD
-                while buffer_running:
-                    try:
-                        msg = await ice_q.get()
-                        if msg.get("event") == "signal/candidate":
-                            early_ice_payloads.append(msg.get("payload") or {})
-                    except asyncio.CancelledError:
-                        break
-                    except Exception:
-                        break
-
-            buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
-
-            # Wait for offer/provide
-            offer_msg = None
             while not offer_msg:
                 msg = await control_q.get()
                 if msg.get("event") in ("signal/offer", "signal/provide"):
                     offer_msg = msg
-        else:
-            # If offer_msg provided, still need to buffer ICE candidates
-            early_ice_payloads: List[Dict[str, Any]] = []
-            ice_q = self.signaler.broker.topic_queue("ice")
-            buffer_running = True
-
-            async def _buffer_ice():
-                while buffer_running:
-                    try:
-                        msg = await ice_q.get()
-                        if msg.get("event") == "signal/candidate":
-                            early_ice_payloads.append(msg.get("payload") or {})
-                    except asyncio.CancelledError:
-                        break
-                    except Exception:
-                        break
-
-            buf_task = asyncio.create_task(_buffer_ice(), name="early-ice-buffer")
 
         payload = offer_msg.get("payload", offer_msg)
 
@@ -845,7 +830,6 @@ class NekoAgent:
             if urls:
                 ice_servers.append(RTCIceServer(urls=urls, username=username, credential=credential))
 
-        # Optionally append default STUN/TURN when policy != strict
         if NEKO_ICE_POLICY != "strict":
             ice_servers.append(RTCIceServer(urls=[NEKO_STUN_URL]))
             if NEKO_TURN_URL:
@@ -860,140 +844,56 @@ class NekoAgent:
         @pc.on("iceconnectionstatechange")
         def _on_ics():
             logger.info("iceConnectionState -> %s", pc.iceConnectionState)
-
-            # Also start keepalive on ICE connected as backup approach
-            if (pc.iceConnectionState == "connected" and
-                pc.connectionState in ("connecting", "connected") and
-                not hasattr(self, '_rtcp_task')):
-                logger.info("ICE connection established - starting RTCP keepalive (backup trigger)")
-
-                async def rtcp_keepalive_ice():
-                    """Send periodic RTCP packets to prevent ICE timeout (ICE-triggered)"""
-                    logger.info("RTCP keepalive task starting (ICE trigger)")
-                    keepalive_count = 0
-
-                    # Run keepalive while ICE remains connected
-                    while (self.pc and
-                           self.pc.iceConnectionState == "connected" and
-                           self.pc.connectionState in ("connecting", "connected")):
-                        try:
-                            # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
-                            async with asyncio.timeout(1.0):
-                                stats = await self.pc.getStats()
-                            keepalive_count += 1
-                            logger.info("RTCP keepalive (ICE) #%d sent (got %d stats)",
-                                      keepalive_count, len(stats) if stats else 0)
-                        except asyncio.TimeoutError:
-                            logger.warning("RTCP keepalive (ICE) #%d timed out - getStats() blocked", keepalive_count + 1)
-                            # Still increment count and continue - server expects regular timing
-                            keepalive_count += 1
-                        except Exception as e:
-                            logger.warning("RTCP keepalive (ICE) failed: %s", e)
-                            break
-
-                        # Send every 5 seconds (reduced frequency to minimize interference)
-                        await asyncio.sleep(5.0)
-
-                    logger.info("RTCP keepalive (ICE) task ended after %d packets (ice: %s, conn: %s)",
-                               keepalive_count,
-                               self.pc.iceConnectionState if self.pc else "None",
-                               self.pc.connectionState if self.pc else "None")
-
-                # Create and store the task
-                try:
-                    loop = asyncio.get_running_loop()
-                    self._rtcp_task = loop.create_task(rtcp_keepalive_ice())
-                    logger.info("RTCP keepalive task created (ICE trigger)")
-                except RuntimeError:
-                    self._rtcp_task = asyncio.create_task(rtcp_keepalive_ice())
-                    logger.info("RTCP keepalive task created (ICE trigger, fallback)")
-
-            # Clean up keepalive task if ICE is no longer connected
-            elif (pc.iceConnectionState in ("disconnected", "failed", "closed") and
-                  hasattr(self, '_rtcp_task')):
-                logger.info("Stopping RTCP keepalive due to ICE state: %s", pc.iceConnectionState)
+            # Stop keepalive if ICE is no longer viable
+            if pc.iceConnectionState in ("disconnected", "failed", "closed") and hasattr(self, "_rtcp_task"):
                 self._rtcp_task.cancel()
-                try:
-                    delattr(self, '_rtcp_task')
-                except AttributeError:
-                    pass
+                with contextlib.suppress(Exception):
+                    delattr(self, "_rtcp_task")
 
         @pc.on("connectionstatechange")
         def _on_cs():
             logger.info("connectionState -> %s", pc.connectionState)
-
-            # Start RTCP keepalive when connected
-            if pc.connectionState == "connected" and not hasattr(self, '_rtcp_task'):
-                logger.info("WebRTC connection established - starting RTCP keepalive")
-
+            # Optional RTCP keepalive once fully connected
+            if NEKO_RTCP_KEEPALIVE and pc.connectionState == "connected" and not hasattr(self, "_rtcp_task"):
                 async def rtcp_keepalive():
-                    """Send periodic RTCP packets to prevent ICE timeout"""
-                    logger.info("RTCP keepalive task starting (connection established)")
-                    keepalive_count = 0
-
-                    # Run keepalive while connection remains connected
+                    logger.info("RTCP keepalive task starting")
+                    count = 0
                     while self.pc and self.pc.connectionState == "connected":
                         try:
-                            # Get stats forces RTCP SR/RR packets to be sent - with timeout protection
                             async with asyncio.timeout(1.0):
-                                stats = await self.pc.getStats()
-                            keepalive_count += 1
-                            logger.info("RTCP keepalive #%d sent (got %d stats)",
-                                      keepalive_count, len(stats) if stats else 0)
+                                _ = await self.pc.getStats()
+                            count += 1
+                            logger.debug("RTCP keepalive #%d sent", count)
                         except asyncio.TimeoutError:
-                            logger.warning("RTCP keepalive #%d timed out - getStats() blocked", keepalive_count + 1)
-                            # Still increment count and continue - server expects regular timing
-                            keepalive_count += 1
+                            logger.warning("RTCP keepalive timeout")
                         except Exception as e:
-                            logger.warning("RTCP keepalive failed: %s", e)
+                            logger.warning("RTCP keepalive error: %s", e)
                             break
-
-                        # Send every 5 seconds (reduced frequency to minimize interference)
                         await asyncio.sleep(5.0)
-
-                    logger.info("RTCP keepalive task ended after %d packets (connection state: %s)",
-                               keepalive_count, self.pc.connectionState if self.pc else "None")
-
-                # Create and store the task - schedule it on the event loop
-                try:
-                    loop = asyncio.get_running_loop()
-                    self._rtcp_task = loop.create_task(rtcp_keepalive())
-                    logger.info("RTCP keepalive task created and scheduled")
-                except RuntimeError:
-                    # Fallback if no loop running (shouldn't happen in this context)
-                    self._rtcp_task = asyncio.create_task(rtcp_keepalive())
-                    logger.info("RTCP keepalive task created (fallback)")
-
-            # Clean up keepalive task if connection is no longer connected
-            elif pc.connectionState in ("disconnected", "failed", "closed"):
-                if hasattr(self, '_rtcp_task'):
-                    logger.info("Stopping RTCP keepalive due to connection state: %s", pc.connectionState)
-                    self._rtcp_task.cancel()
-                    # Remove the attribute immediately to allow recreation
-                    try:
-                        delattr(self, '_rtcp_task')
-                    except AttributeError:
-                        pass
+                    logger.info("RTCP keepalive task ended after %d packets", count)
+                self._rtcp_task = asyncio.create_task(rtcp_keepalive())
+            elif pc.connectionState in ("disconnected", "failed", "closed") and hasattr(self, "_rtcp_task"):
+                self._rtcp_task.cancel()
+                with contextlib.suppress(Exception):
+                    delattr(self, "_rtcp_task")
 
         @pc.on("icecandidate")
-        async def _on_ic(cand):
+        async def _on_ic(cand: RTCIceCandidate):
             await self._on_ice(cand)
 
         @pc.on("track")
-        async def _on_tr(track):
+        async def _on_tr(track: VideoStreamTrack):
             await self._on_track(track)
 
         remote_sdp = payload.get("sdp")
         remote_type = payload.get("type", "offer")
         if not remote_sdp:
-            # stop buffering before raising
             buffer_running = False
             buf_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await buf_task
             raise RuntimeError("Missing SDP in offer payload")
 
-        # Apply remote SDP and answer
         await pc.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp, type=remote_type))
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
@@ -1002,13 +902,13 @@ class NekoAgent:
             "payload": {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type},
         })
 
-        # Stop buffering and apply any early candidates collected before SRD
+        # --- Stop buffering & APPLY EARLY ICE ---
         buffer_running = False
         buf_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await buf_task
 
-        # Drain any remaining ICE already queued (non-blocking) and append to buffer
+        # Drain any queued ICE quickly and append
         while True:
             try:
                 msg = ice_q.get_nowait()
@@ -1018,7 +918,6 @@ class NekoAgent:
                 if msg.get("event") == "signal/candidate":
                     early_ice_payloads.append(msg.get("payload") or {})
 
-        # Add buffered candidates now that SRD is set
         for pay in early_ice_payloads:
             try:
                 ice = self._parse_remote_candidate(pay)
@@ -1031,49 +930,56 @@ class NekoAgent:
         q = self.signaler.broker.topic_queue("control")
         try:
             while not self.shutdown.is_set():
-                msg = await q.get()
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 if msg.get("event") == "signal/close":
                     logger.info("Remote close received; triggering reconnection.")
-                    # Don't set shutdown - let the connection restart
                     return
         except asyncio.CancelledError:
-            pass
+            return
 
     async def _consume_ice_topic(self) -> None:
         q = self.signaler.broker.topic_queue("ice")
         try:
             while not self.shutdown.is_set():
-                msg = await q.get()
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 if msg.get("event") == "signal/candidate":
                     ice = self._parse_remote_candidate(msg.get("payload") or {})
                     if ice and self.pc:
                         with contextlib.suppress(Exception):
                             await self.pc.addIceCandidate(ice)
         except asyncio.CancelledError:
-            pass
+            return
 
     async def _consume_video_lite_topic(self) -> None:
-        # Lite frames are consumed by LiteFrameSource._run; keep stub here for symmetry
         ch = self.signaler.broker.topic_latest("video")
         try:
             while not self.shutdown.is_set():
-                _ = await ch.get()
-                # No-op: decoding handled by LiteFrameSource
+                try:
+                    _ = await asyncio.wait_for(ch.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
         except asyncio.CancelledError:
-            pass
+            return
 
-    # --- System events (heartbeats, keyboard map, host changes, screen size)
+    # --- System events
     async def _consume_system_topic(self) -> None:
         q = self.signaler.broker.topic_queue("system")
         try:
             while not self.shutdown.is_set():
-                msg = await q.get()
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 ev = msg.get("event","")
                 payload = msg.get("payload", {})
 
-                # Heartbeat - respond via normal queue to maintain connection
                 if ev == "system/heartbeat":
-                    # Use normal send queue to avoid WebSocket write conflicts
                     try:
                         await self.signaler.send({"event": "client/heartbeat"})
                         logger.debug("Heartbeat response queued")
@@ -1081,7 +987,6 @@ class NekoAgent:
                         logger.warning("Failed to queue heartbeat response: %s", e)
                     continue
 
-                # Initial session metadata
                 if ev == "system/init" and isinstance(payload, dict):
                     self.session_id = payload.get("session_id") or self.session_id
                     if (size := payload.get("screen_size")) and isinstance(size, dict):
@@ -1091,23 +996,20 @@ class NekoAgent:
                         logger.info("Initial screen size %dx%d", w, h)
                     continue
 
-                # Screen size update
                 if ev == "screen/updated" and isinstance(payload, dict):
                     if "width" in payload and "height" in payload:
                         self.screen_size = (int(payload["width"]), int(payload["height"]))
                         logger.info("Screen size changed to %dx%d", *self.screen_size)
                     continue
 
-                # Host changes: re-request if lost
                 if ev == "control/host" and isinstance(payload, dict):
                     host_id = payload.get("host_id")
                     has_host = payload.get("has_host")
                     if (not has_host) or (self.session_id and host_id != self.session_id):
-                        logger.info("Host control lost/changed — re-requesting.")
+                        logger.info("Host control lost/changed - re-requesting.")
                         asyncio.create_task(self.signaler.send({"event": "control/request"}))
                     continue
 
-                # Keyboard map updates (two shapes supported)
                 if ev == "keyboard/map":
                     mapping = None
                     if isinstance(payload, dict):
@@ -1120,13 +1022,12 @@ class NekoAgent:
                         logger.info("Keyboard map updated (+%d entries).", len(mapping))
                     continue
 
-                # Error routing
                 if ev.startswith("error/"):
                     logger.error("[server] %s :: %s", ev, json.dumps(payload, ensure_ascii=False))
                     continue
 
         except asyncio.CancelledError:
-            pass
+            return
         except Exception as e:
             logger.error("System consumer error: %s", e, exc_info=True)
 
@@ -1134,7 +1035,10 @@ class NekoAgent:
         q = self.signaler.broker.topic_queue("chat")
         try:
             while not self.shutdown.is_set():
-                msg = await q.get()
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
                 payload = msg.get("payload", {})
                 task_update = None
                 content = payload.get("content")
@@ -1148,30 +1052,43 @@ class NekoAgent:
                     logger.info("Chat task update: %s", task_update)
                     self.nav_task = task_update
         except asyncio.CancelledError:
-            pass
-
-    # Removed _respond_heartbeat_direct() - server ignores client/heartbeat responses
-    # and direct WebSocket writes can conflict with the send queue causing connection issues
+            return
 
     # --- Main loop: observe -> decide -> act
     async def _main_loop(self) -> None:
         history: List[Dict[str, Any]] = []
         step = 0
+        no_img_since = time.monotonic()
+
         try:
+            # Wait for the first frame, but not forever
+            if self.frame_source and hasattr(self.frame_source, "first_frame"):
+                try:
+                    await asyncio.wait_for(self.frame_source.first_frame.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.error("No video frames received within 5s after connect; aborting run.")
+                    return
+
             while not self.shutdown.is_set() and step < self.max_steps:
                 navigation_steps.inc()
                 if not self.frame_source:
                     await asyncio.sleep(0.01); continue
-                
-                # Check if connection is still alive before fetching frames
+
+                # Stop promptly if the connection has closed (important for lite mode)
                 if self.signaler._closed.is_set():
-                    logger.warning("Connection closed, stopping navigation loop")
+                    logger.warning("Connection closed; stopping navigation loop")
                     break
-                    
+
                 img = await self.frame_source.get()
                 if img is None:
-                    await asyncio.sleep(0.01); continue
-                # Resize for model while preserving action coords (we keep normalized)
+                    # Give up if we can't decode frames for a while
+                    if time.monotonic() - no_img_since > 5.0:
+                        logger.error("No decodable frames for 5s; aborting current run.")
+                        break
+                    await asyncio.sleep(0.01)
+                    continue
+
+                no_img_since = time.monotonic()
                 img = resize_and_validate_image(img)
                 act = await self._navigate_once(img, history, step)
                 if not act or act.get("action") == "ANSWER":
@@ -1180,44 +1097,37 @@ class NekoAgent:
                 step += 1
                 await asyncio.sleep(0.01)
         except asyncio.CancelledError:
-            logger.info("🚫 Navigation loop cancelled - shutting down gracefully")
-            # Propagate cancellation so the TaskGroup cancels sibling tasks
+            logger.info("Navigation loop cancelled - shutting down")
             raise
         except Exception as e:
-            logger.error("❌ Navigation loop error: %s", e, exc_info=True)
+            logger.error("Navigation loop error: %s", e, exc_info=True)
         finally:
             if self.shutdown.is_set():
-                logger.info("🏁 Agent shutdown requested: steps completed=%d", step)
+                logger.info("Agent shutdown requested: steps=%d", step)
             else:
                 logger.info("Run complete: steps=%d", step)
                 if self.online:
                     logger.info("Online mode enabled; idling for more commands.")
-                    # Dummy idle: keep task alive until shutdown or disconnect
                     try:
                         while not self.shutdown.is_set() and not getattr(self.signaler, "_closed", asyncio.Event()).is_set():
                             await asyncio.sleep(0.5)
                     except asyncio.CancelledError:
-                        # Propagate to cancel siblings
-                        raise
+                        return
                 else:
                     logger.info("Offline mode; requesting clean shutdown.")
                     self.shutdown.set()
-                    # Cancel siblings and exit TaskGroup to allow cleanup
-                    raise asyncio.CancelledError
+            return
 
     async def _log_inference_progress(self, start_time: float, step: int) -> None:
-        """Log inference progress every 2 seconds with elapsed time."""
         try:
-            await asyncio.sleep(2.0)  # First progress log after 2 seconds
+            await asyncio.sleep(2.0)
             while True:
                 elapsed = time.time() - start_time
-                current_time = time.strftime("%H:%M:%S", time.localtime())
                 device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
-                logger.info("⏳ Model inference IN PROGRESS (step=%d) at %s | Elapsed: %.1fs | Device: %s",
-                          step, current_time, elapsed, device_status)
-                await asyncio.sleep(2.0)  # Log progress every 2 seconds
+                logger.info("Model inference in progress (step=%d) | Elapsed: %.1fs | Device: %s",
+                            step, elapsed, device_status)
+                await asyncio.sleep(2.0)
         except asyncio.CancelledError:
-            # Task was cancelled when inference completed
             pass
 
     def _crop_image(self, image: Image.Image, click_xy: Tuple[float,float], crop_factor: float=0.5) -> Tuple[Image.Image, Tuple[int,int,int,int]]:
@@ -1235,7 +1145,6 @@ class NekoAgent:
         full_w, full_h = original_img.size
         crop_box = (0,0,full_w,full_h)
 
-        raw_output = ""
         act: Optional[Dict[str,Any]] = None
 
         for i in range(self.refinement_steps):
@@ -1253,61 +1162,37 @@ class NekoAgent:
             text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             inputs = self.processor(text=[text], images=[current_img], videos=None, padding=True, return_tensors="pt").to(self.model.device)
 
-            # Enhanced inference logging with detailed timing
             inference_start_time = time.time()
-            start_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_start_time))
-            logger.info("🧠 Model inference STARTING (step=%d) at %s", step, start_timestamp)
+            logger.info("Model inference starting (step=%d)", step)
 
-            # Use a dedicated thread pool for model inference to avoid blocking the event loop
             if not hasattr(self, '_model_executor'):
                 self._model_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-inference")
-            
+
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(
-                self._model_executor, 
+                self._model_executor,
                 lambda: self.model.generate(**inputs, max_new_tokens=128)
             )
-
-            # Store reference for signal handler cancellation
             self._current_inference_task = future
-
-            # Create progress logging task
             progress_task = asyncio.create_task(self._log_inference_progress(inference_start_time, step))
 
             try:
                 with inference_latency.time():
                     async with asyncio.timeout(120.0):
                         gen = await future
-
-                # Log successful completion
-                inference_end_time = time.time()
-                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
-                duration = inference_end_time - inference_start_time
+                duration = time.time() - inference_start_time
                 device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
-                logger.info("✅ Model inference COMPLETED (step=%d) at %s | Total duration: %.2fs | Device: %s",
-                          step, end_timestamp, duration, device_status)
+                logger.info("Model inference completed (step=%d) | Duration: %.2fs | Device: %s", step, duration, device_status)
 
             except asyncio.TimeoutError:
                 future.cancel()
-                inference_end_time = time.time()
-                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
-                duration = inference_end_time - inference_start_time
-                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
-                logger.error("⏰ Model inference TIMEOUT (step=%d) at %s | Duration before timeout: %.2fs | Device: %s",
-                           step, end_timestamp, duration, device_status)
+                logger.error("Model inference timeout (step=%d)", step)
                 parse_errors.inc()
                 return None
             except asyncio.CancelledError:
-                # Handle cancellation (from signal handler or timeout)
-                inference_end_time = time.time()
-                end_timestamp = time.strftime("%H:%M:%S", time.localtime(inference_end_time))
-                duration = inference_end_time - inference_start_time
-                device_status = "GPU" if torch.cuda.is_available() and self.model.device.type == "cuda" else "CPU"
-                logger.info("🚫 Model inference CANCELLED (step=%d) at %s | Duration: %.2fs | Device: %s",
-                          step, end_timestamp, duration, device_status)
+                logger.info("Model inference cancelled (step=%d)", step)
                 return None
             finally:
-                # Clear the task reference and cancel progress logging
                 self._current_inference_task = None
                 progress_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1318,7 +1203,7 @@ class NekoAgent:
             act = safe_parse_action(raw_output, nav_mode=self.nav_mode)
             logger.info("Raw model output: %s", raw_output)
 
-            # Optional click refinement if the model emits {x,y} (legacy); current schema uses position
+            # Optional refinement: only if model emitted normalized 'x'/'y' fields for CLICK
             if not (act and act.get("action") == "CLICK" and act.get("x") is not None and act.get("y") is not None):
                 break
 
@@ -1331,6 +1216,9 @@ class NekoAgent:
             final_x = abs_x / full_w
             final_y = abs_y / full_h
             act["x"], act["y"] = final_x, final_y
+            # Ensure executor uses refined coordinates even if the model omitted 'position'
+            if not isinstance(act.get("position"), list):
+                act["position"] = [final_x, final_y]
 
             if i < self.refinement_steps - 1:
                 current_img, crop_box = self._crop_image(original_img, (final_x, final_y))
@@ -1397,7 +1285,6 @@ class NekoAgent:
                 await self.signaler.send({"event":"control/keyup","payload":{"keysym":ks}})
 
         try:
-            # CLICK/TAP/SELECT/HOVER
             if typ in {"CLICK","TAP","SELECT","HOVER"} and isinstance(pos, list) and len(pos) == 2:
                 x,y = to_xy(pos)
                 await move(x,y)
@@ -1408,24 +1295,18 @@ class NekoAgent:
                     await button_press(x,y,btn)
                 return
 
-            # INPUT (focus then type)
             if typ == "INPUT" and val and isinstance(pos, list) and len(pos) == 2:
                 x,y = to_xy(pos)
                 await move(x,y)
                 await button_press(x,y,"left")
                 for ch in str(val):
-                    if ch == "\n":
-                        await key_once("Enter")
-                    else:
-                        await key_once(ch)
+                    await key_once("Enter" if ch == "\n" else ch)
                 return
 
-            # ENTER
             if typ == "ENTER":
                 await key_once("Enter")
                 return
 
-            # SCROLL using delta_x/delta_y like the manual client
             if typ == "SCROLL" and val:
                 direction = str(val).lower()
                 amount = action.get("amount", 1)
@@ -1444,7 +1325,6 @@ class NekoAgent:
                     await self.signaler.send({"event":"control/scroll","payload":{"delta_x":dx,"delta_y":dy}})
                 return
 
-            # SWIPE drag pos[0] -> pos[1]
             if typ == "SWIPE" and isinstance(pos, list) and len(pos) == 2 and all(isinstance(p, list) and len(p) == 2 for p in pos):
                 x1,y1 = to_xy(pos[0]); x2,y2 = to_xy(pos[1])
                 await move(x1,y1)
@@ -1454,7 +1334,6 @@ class NekoAgent:
                 await button_up(x2,y2,"left")
                 return
 
-            # SELECT_TEXT (drag)
             if typ == "SELECT_TEXT" and isinstance(pos, list) and len(pos) == 2 and all(isinstance(p, list) and len(p) == 2 for p in pos):
                 x1,y1 = to_xy(pos[0]); x2,y2 = to_xy(pos[1])
                 await move(x1,y1)
@@ -1463,7 +1342,6 @@ class NekoAgent:
                 await button_up(x2,y2,"left")
                 return
 
-            # COPY (Ctrl+C)
             if typ == "COPY":
                 await key_down("Control")
                 await key_once("c")
@@ -1471,7 +1349,6 @@ class NekoAgent:
                 logger.info("[COPY] hint=%r", action.get("value"))
                 return
 
-            # ANSWER is agent-internal (no control emission)
             if typ == "ANSWER":
                 logger.info("[ANSWER] %r", val)
                 return
@@ -1518,9 +1395,9 @@ class NekoAgent:
             return
         self._cleaning = True
         try:
-            # Cancel TaskGroup-managed tasks by dropping ref (context manager already cancels)
             self._tg = None
-            # Cancel any running Signaler tasks (WS read/send)
+
+            # Cancel WS loops promptly to reduce traffic during teardown
             sig = getattr(self, "signaler", None)
             if sig is not None:
                 try:
@@ -1532,17 +1409,18 @@ class NekoAgent:
                 finally:
                     sig._tasks.clear()
 
-            # Shutdown model executor thread pool
+            # Stop model executor
             if hasattr(self, '_model_executor'):
                 self._model_executor.shutdown(wait=True, cancel_futures=True)
                 delattr(self, '_model_executor')
 
-            # Cancel RTCP keepalive task
-            if hasattr(self, '_rtcp_task'):
+            # Cancel RTCP keepalive task if enabled and running
+            if hasattr(self, "_rtcp_task"):
                 self._rtcp_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._rtcp_task
-                delattr(self, '_rtcp_task')  # Clean up the attribute
+                with contextlib.suppress(Exception):
+                    delattr(self, "_rtcp_task")
 
             # Best-effort unhost
             try:
@@ -1551,26 +1429,7 @@ class NekoAgent:
             except Exception:
                 pass
 
-            # Close PC
-            pc = getattr(self, "pc", None)
-            if pc:
-                try:
-                    for sender in pc.getSenders() or []:
-                        track = getattr(sender, "track", None)
-                        if track:
-                            with contextlib.suppress(Exception):
-                                await track.stop()
-                except Exception:
-                    pass
-                with contextlib.suppress(Exception):
-                    try:
-                        async with asyncio.timeout(5):
-                            await pc.close()
-                    except asyncio.TimeoutError:
-                        pass
-                self.pc = None
-
-            # Stop frame source
+            # Stop frame source FIRST so the reader exits before the PC/track vanish.
             fs = getattr(self, "frame_source", None)
             if fs:
                 with contextlib.suppress(Exception):
@@ -1580,6 +1439,54 @@ class NekoAgent:
                     except asyncio.TimeoutError:
                         pass
                 self.frame_source = None
+
+            # Close PC - stop receivers/transceivers & tracks before close
+            pc = getattr(self, "pc", None)
+            if pc:
+                try:
+                    # Stop receivers/transceivers; some .stop() are sync, some async
+                    recv_tasks = []
+                    for r in (pc.getReceivers() or []):
+                        stop = getattr(r, "stop", None)
+                        if callable(stop):
+                            res = stop()
+                            if asyncio.iscoroutine(res):
+                                recv_tasks.append(res)
+                        # also stop underlying track if present
+                        tr = getattr(r, "track", None)
+                        if tr and hasattr(tr, "stop"):
+                            with contextlib.suppress(Exception):
+                                tr.stop()
+                    xcv_tasks = []
+                    for t in (pc.getTransceivers() or []):
+                        stop = getattr(t, "stop", None)
+                        if callable(stop):
+                            res = stop()
+                            if asyncio.iscoroutine(res):
+                                xcv_tasks.append(res)
+
+                    for sender in pc.getSenders() or []:
+                        track = getattr(sender, "track", None)
+                        if track:
+                            with contextlib.suppress(Exception):
+                                await track.stop()
+
+                    if recv_tasks or xcv_tasks:
+                        try:
+                            async with asyncio.timeout(3):
+                                await asyncio.gather(*recv_tasks, *xcv_tasks, return_exceptions=True)
+                        except asyncio.TimeoutError:
+                            logger.warning("Timeout while stopping receivers/transceivers")
+                except Exception:
+                    pass
+
+                with contextlib.suppress(Exception):
+                    try:
+                        async with asyncio.timeout(5):
+                            await pc.close()
+                    except asyncio.TimeoutError:
+                        logger.warning("Timeout waiting for RTCPeerConnection.close()")
+                self.pc = None
 
             # Close WS last
             sig = getattr(self, "signaler", None)
@@ -1593,96 +1500,51 @@ class NekoAgent:
 
             # Stop Prometheus HTTP server if we started one
             ms = getattr(self, "_metrics_server", None)
+            mt = getattr(self, "_metrics_thread", None)
             if ms is not None:
                 with contextlib.suppress(Exception):
-                    # Prefer a graceful shutdown if supported
                     if hasattr(ms, "shutdown"):
                         ms.shutdown()
                     if hasattr(ms, "server_close"):
                         ms.server_close()
-                try:
-                    delattr(self, "_metrics_server")
-                except Exception:
-                    pass
+            if mt is not None:
+                with contextlib.suppress(Exception):
+                    mt.join(timeout=1.0)
+            for attr in ("_metrics_server","_metrics_thread"):
+                if hasattr(self, attr):
+                    with contextlib.suppress(Exception):
+                        delattr(self, attr)
 
-            # As a fallback, detach collectors to avoid lingering background activity
-            try:
-                import prometheus_client
-                reg = prometheus_client.REGISTRY
-                if hasattr(reg, "_collector_to_names"):
-                    reg._collector_to_names.clear()
-                if hasattr(reg, "_names_to_collectors"):
-                    reg._names_to_collectors.clear()
-            except Exception:
-                pass
+            # Small grace period for background libs
+            await asyncio.sleep(0.2)
 
-            # Final step: Force cleanup of any lingering background threads
-            try:
-                import threading
-                import time
-                
-                # Give threads a brief moment to cleanup naturally
-                await asyncio.sleep(0.2)
-                
-                # Check for lingering threads that might prevent exit
-                active_threads = [t for t in threading.enumerate() 
-                                if t.is_alive() and t != threading.current_thread()]
-                if active_threads:
-                    thread_names = [t.name for t in active_threads]
-                    logger.warning("Background threads still active: %s", thread_names)
-                    
-                    # For aiortc and other stubborn background threads, force process exit
-                    # This is necessary because some C extension threads don't respect Python cleanup
-                    if any("aiortc" in name.lower() or "av-" in name.lower() or 
-                          name.startswith("Thread-") for name in thread_names):
-                        logger.info("Forcing process exit due to persistent media threads")
-                        # Schedule immediate exit to ensure it happens
-                        def force_exit():
-                            import os
-                            os._exit(0)
-                        
-                        # Give logs a moment to flush, then force exit
-                        import threading
-                        exit_timer = threading.Timer(0.3, force_exit)
-                        exit_timer.daemon = True
-                        exit_timer.start()
-                        
-            except Exception:
-                pass
+            # Optional hard-exit guard if non-daemon threads linger
+            if FORCE_EXIT_GUARD_MS > 0:
+                await asyncio.sleep(FORCE_EXIT_GUARD_MS / 1000.0)
+                import threading, os as _os
+                actives = [t for t in threading.enumerate()
+                           if t.is_alive() and t is not threading.current_thread() and not t.daemon]
+                if actives:
+                    names = [t.name for t in actives]
+                    logger.warning("Non-daemon threads still active: %s", names)
+                    logger.info("Forcing process exit now to avoid hang")
+                    _os._exit(0)
+
         finally:
             self._cleaning = False
             logger.info("Cleanup complete; agent resources released.")
 
     async def _shutdown_watcher(self) -> None:
-        """Wait for shutdown, then stop background loops and cancel group.
-
-        This does minimal, targeted cancellation of background tasks created
-        outside the TaskGroup (RTCP keepalive and WS loops) so they stop
-        promptly. Full resource cleanup still happens exactly once in
-        ``run()``'s ``finally`` block.
-        """
         await self.shutdown.wait()
-
-        # Immediately stop RTCP keepalive if it exists (created outside TG)
-        if hasattr(self, "_rtcp_task"):
-            try:
-                self._rtcp_task.cancel()
-            except Exception:
-                pass
-
-        # Nudge WebSocket loops to exit quickly without fully closing here
         sig = getattr(self, "signaler", None)
         if sig is not None:
             try:
-                # Signal loops to stop and cancel their tasks
                 sig._closed.set()
                 for t in list(getattr(sig, "_tasks", [])):
                     if not t.done():
                         t.cancel()
             except Exception:
                 pass
-
-        # Cancel the TaskGroup by raising; cleanup is performed in ``run()``
         raise asyncio.CancelledError
 
 # ----------------------
@@ -1709,14 +1571,12 @@ async def main() -> None:
     logging.getLogger().setLevel(args.loglevel.upper())
 
     logger.info("Loading model/processor ...")
-    # Determine device/dtype
     device = "cpu"
     dtype = torch.float32
-    
+
     if torch.cuda.is_available():
         device = "cuda"
         dtype = torch.bfloat16
-        # Log GPU information
         gpu_name = torch.cuda.get_device_name(0)
         gpu_memory = torch.cuda.get_device_properties(0).total_memory / 1e9
         logger.info("CUDA GPU detected: %s (%.1fGB)", gpu_name, gpu_memory)
@@ -1728,7 +1588,7 @@ async def main() -> None:
         except RuntimeError:
             dtype = torch.float32
         device = "mps"
-        logger.info("Apple Metal Performance Shaders (MPS) detected")
+        logger.info("Apple MPS detected")
         os.makedirs(OFFLOAD_FOLDER, exist_ok=True)
     else:
         logger.warning("No GPU acceleration available - using CPU")
@@ -1743,10 +1603,9 @@ async def main() -> None:
         size={"shortest_edge": SIZE_SHORTEST_EDGE, "longest_edge": SIZE_LONGEST_EDGE},
         trust_remote_code=True
     )
-    
+
     logger.info("Model loaded successfully on device: %s (dtype: %s)", model.device, dtype)
-    
-    # Log GPU memory usage if CUDA is available
+
     if device == "cuda":
         allocated_memory = torch.cuda.memory_allocated(0) / 1e9
         logger.info("GPU memory allocated: %.2fGB", allocated_memory)
@@ -1767,7 +1626,6 @@ async def main() -> None:
             host = base.split("://",1)[-1].rstrip("/")
             scheme = "wss" if base.startswith("https") else "ws"
             ws_url = f"{scheme}://{host}/api/ws?token={tok}"
-            # Avoid printing sensitive token material
             print(f"[INFO] REST login OK, WS host={host} path=/api/ws", file=sys.stderr)
         except Exception as e:
             print(f"REST login failed: {e}", file=sys.stderr); sys.exit(1)
@@ -1791,8 +1649,5 @@ if __name__ == "__main__":
     asyncio.run(main())
 
 def cli() -> None:
-    """Synchronous console entrypoint wrapper for packaging.
-
-    Calls the async main() via asyncio.run().
-    """
+    """Synchronous console entrypoint wrapper for packaging."""
     asyncio.run(main())

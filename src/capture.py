@@ -26,10 +26,10 @@ AWS_* envs and S3_ENDPOINT_URL for MinIO/Ceph style endpoints.
 
 Typical use
 -----------
-1) Run your **agent** in `--online` mode so it emits:
-   - "Starting task: …" (begin)
+1) Send commands in the Neko chat:
+   - "/start <task description>" (begin recording)
    - "Action: {…}" (step annotations)
-   - "Completed task: …" or "Answer: …" (end)
+   - "/stop" (end recording)
 
 2) Run this **capture** alongside, pointed at the same Neko.
    It will observe chat, record frames at CAPTURE_FPS, and commit each task as an episode.
@@ -413,10 +413,8 @@ class NekoSession:
 # -----------------------
 # Capture Orchestrator
 # -----------------------
-TASK_CMD_RE   = re.compile(r"^/task\s+(.+)$", re.IGNORECASE)
-STARTING_RE   = re.compile(r"^Starting task:\s*(.+)$", re.IGNORECASE)
-COMPLETED_RE  = re.compile(r"^Completed task:\s*(.+)$", re.IGNORECASE)
-ANSWER_RE     = re.compile(r"^Answer:\s*(.+)$", re.IGNORECASE)
+START_RE      = re.compile(r"^/start\s+(.+)$", re.IGNORECASE)
+STOP_RE       = re.compile(r"^/stop\s*$", re.IGNORECASE)
 ACTION_RE     = re.compile(r"^Action:\s*(\{.*\})\s*$", re.DOTALL)
 
 class Capture:
@@ -579,14 +577,14 @@ class Capture:
                 text = text.strip()
 
                 # Detect task boundaries
-                m = STARTING_RE.match(text) or TASK_CMD_RE.match(text)
-                if m and not self._ep:
-                    task_text = m.group(1).strip()
+                start_match = START_RE.match(text)
+                if start_match and not self._ep:
+                    task_text = start_match.group(1).strip()
                     self._begin_episode(task_text)
                     continue
 
-                if (COMPLETED_RE.match(text) or ANSWER_RE.match(text)) and self._ep:
-                    self._end_episode("completed")
+                if STOP_RE.match(text) and self._ep:
+                    self._end_episode("stopped")
                     continue
 
                 # Parse action annotations ("Action: {...}")

@@ -1,4 +1,3 @@
-# flake.nix
 {
   description = "A development environment for the Neko Agent project";
 
@@ -20,50 +19,67 @@
               (import ./overlays/pylibsrtp.nix)
               (import ./overlays/aioice.nix)
               (import ./overlays/aiortc.nix)
+              (import ./overlays/znver2-flags.nix)   # provides pkgs.nekoZnver2Env
               ml-pkgs.overlays.torch-family
             ];
           };
+
+          # Common CUDA pin
+          cuda = pkgs.cudaPackages_12_8;
+
+          # Helper: load .env if present
+          loadDotenv = ''
+            if [ -f .env ]; then
+              set -a; source .env; set +a
+            fi
+          '';
+
+          # CUDA env used by GPU shells
+          cudaEnv = ''
+            export CUDA_HOME=${cuda.cudatoolkit}
+            export CUDA_PATH=$CUDA_HOME
+            export PATH=$CUDA_HOME/bin:$PATH
+            export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${cuda.cudnn}/lib:$LD_LIBRARY_PATH
+            export NVIDIA_VISIBLE_DEVICES=''${NVIDIA_VISIBLE_DEVICES:-all}
+            export NVIDIA_DRIVER_CAPABILITIES=''${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}
+            export CUDA_MODULE_LOADING=''${CUDA_MODULE_LOADING:-LAZY}
+            export PYTORCH_CUDA_ALLOC_CONF=''${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+          '';
+
+          # Python env (binary CUDA wheels for portability).
+          pyEnvGeneric = pkgs.python3.withPackages (ps: [
+            ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
+            ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; })
+            ps.pillow ps.websockets ps."prometheus-client" ps.av
+            pkgs.python3Packages.pylibsrtp
+            pkgs.python3Packages.aioice
+            pkgs.python3Packages.aiortc
+            ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
+          ]);
+
+          # If you want fully from-source PyTorch, swap the -bin packages here.
+          pyEnvOpt = pyEnvGeneric;
+
+          # Zen2 flags script from overlay
+          znver2File = pkgs.nekoZnver2Env;
         in
         {
+          # === your original default shell (kept functional) ===
           default = pkgs.mkShell {
             buildInputs = [
-              # Media and system tools
-              pkgs.ffmpeg
-              pkgs.pkgconf
-              pkgs.libvpx
-              pkgs.just
-
-              # Python SRTP/ICE/RTCP libraries
+              pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just
               pkgs.python3Packages.pylibsrtp
               pkgs.python3Packages.aioice
               pkgs.python3Packages.aiortc
-
-              # Python AI and utility packages
-              (pkgs.python13.withPackages (ps: with ps; [
-                transformers
-                torch
-                torchvision
-                pillow
-                accelerate
-                websockets
-                prometheus-client
-                av
+              (pkgs.python3.withPackages (ps: with ps; [
+                transformers torch torchvision pillow accelerate websockets prometheus-client av
               ]))
-
-              # Node.js runtime and Claude Code CLI
-              pkgs.nodejs_20
-              pkgs.claude-code
-              pkgs.nodePackages.npm
+              pkgs.nodejs_20 pkgs.claude-code pkgs.nodePackages.npm
             ];
-
             shellHook = ''
-              if [ -f .env ]; then
-                set -a; source .env; set +a
-              fi
-
+              ${loadDotenv}
               export NPM_CONFIG_PREFIX=$PWD/.npm-global
               export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
-
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
@@ -71,105 +87,32 @@
             '';
           };
 
+          # === your original GPU shell (kept functional, minor tidy) ===
           gpu = pkgs.mkShell {
             packages = with pkgs; [
-              # Media and system tools
-              ffmpeg
-              pkgconf
-              libvpx
-              just
-
-              # NVIDIA and CUDA support (align with driver CUDA 12.8)
-              cudaPackages_12_8.cudatoolkit
-              cudaPackages_12_8.cudnn
-              cudaPackages_12_8.nccl
-
-              # Python with all ML/AI packages via Nix
+              ffmpeg pkgconf libvpx just
+              cuda.cudatoolkit cuda.cudnn cuda.nccl
               (python3.withPackages (ps: [
-                # PyTorch binary wheels with CUDA support
-                ps."torch-bin"
-                ps."torchvision-bin"
-                ps."torchaudio-bin"
-                ps.transformers
-                (ps.accelerate.override { torch = ps."torch-bin"; })
-                ps.pillow
-
-                # Network and utility packages
-                ps.websockets
-                ps."prometheus-client"
-                ps.av
-
-                # SRTP/ICE/RTCP libraries from overlays
-                pkgs.python3Packages.pylibsrtp
-                pkgs.python3Packages.aioice
-                pkgs.python3Packages.aiortc
-
-                # Additional useful packages
-                ps.numpy
-                ps.scipy
-                ps.requests
-                ps.setuptools
-                ps.wheel
+                ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
+                ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; }) ps.pillow
+                ps.websockets ps."prometheus-client" ps.av
+                pkgs.python3Packages.pylibsrtp pkgs.python3Packages.aioice pkgs.python3Packages.aiortc
+                ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
               ]))
-
-              # Node.js runtime and Claude Code CLI
-              nodejs_20
-              claude-code
-              nodePackages.npm
-
-              # Additional utilities
-              git
-              curl
-              wget
+              nodejs_20 claude-code nodePackages.npm git curl wget
             ];
-
             shellHook = ''
-              # Load .env if present
-              if [ -f .env ]; then
-                set -a; source .env; set +a
-              fi
-
-              # Set up npm for codex
-              export NPM_CONFIG_PREFIX=$PWD/.npm-global
-              export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
-
-              # Set CUDA environment variables
-              export CUDA_HOME=${pkgs.cudaPackages_12_8.cudatoolkit}
-              export CUDA_PATH=$CUDA_HOME
-              export PATH=$CUDA_HOME/bin:${pkgs.claude-code}/bin:${pkgs.nodejs_20}/bin:$NPM_CONFIG_PREFIX/bin:$PATH
-              # Only add CUDA + cuDNN libs; rely on host libcuda from system/driver
-              export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${pkgs.cudaPackages_12_8.cudnn}/lib:$LD_LIBRARY_PATH
-              export NVIDIA_VISIBLE_DEVICES=all
-              export NVIDIA_DRIVER_CAPABILITIES=compute,utility
-              export CUDA_MODULE_LOADING=LAZY
-              export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-
-              # Quick CUDA + PyTorch check (non-fatal)
+              ${loadDotenv}
+              ${cudaEnv}
               python - <<'PY'
-import os
 try:
     import torch
-    print(f"PyTorch: {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
-    print(f"CUDA build: {getattr(torch.version, 'cuda', None)}")
-    if torch.cuda.is_available():
-        print(f"Devices: {torch.cuda.device_count()}")
-        print(f"cuDNN: {torch.backends.cudnn.version()}")
-        try:
-            print('Device 0:', torch.cuda.get_device_name(0))
-        except Exception as e:
-            print('Device name failed:', e)
-    else:
-        print('LD_LIBRARY_PATH:', os.environ.get('LD_LIBRARY_PATH', "")[:200])
+    print(f"PyTorch: {torch.__version__}, CUDA: {getattr(torch.version, 'cuda', None)}, avail={torch.cuda.is_available()}")
 except Exception as e:
-    print(f"PyTorch check skipped: {e}")
-try:
-    import websockets
-    print("websockets import OK")
-except Exception as e:
-    print(f"websockets import failed: {e}")
+    print("Torch check:", e)
 PY
-
-              # Install codex if not present
+              export NPM_CONFIG_PREFIX=$PWD/.npm-global
+              export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
@@ -177,27 +120,13 @@ PY
             '';
           };
 
+          # === your original docker mgmt shell (kept) ===
           neko = pkgs.mkShell {
             buildInputs = [
-              # Docker and container tools
-              pkgs.colima
-              pkgs.docker
-              pkgs.docker-buildx
-              pkgs.docker-compose
-
-              # Utilities
-              pkgs.curl
-              pkgs.jq
-
-              # Node.js and npm for codex
-              pkgs.nodejs_20
-              pkgs.nodePackages.npm
-
-              # Neko services management script
+              pkgs.colima pkgs.docker pkgs.docker-buildx pkgs.docker-compose
+              pkgs.curl pkgs.jq pkgs.nodejs_20 pkgs.nodePackages.npm
               (pkgs.writeShellScriptBin "neko-services" ''
                 COMPOSE_FILE="${./docker-compose.yml}"
-
-                # Ensure Colima is running
                 ensure_colima() {
                   if ! ${pkgs.colima}/bin/colima status >/dev/null 2>&1; then
                     echo "Starting Colima..."
@@ -206,102 +135,60 @@ PY
                   fi
                   export DOCKER_HOST="unix://$(readlink -f ~/.colima/default/docker.sock)"
                 }
-
                 case "$1" in
-                  up)
-                    echo "Starting Neko browser service..."
-                    ensure_colima
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" up -d
-                    echo "Neko browser available at http://localhost:8080"
-                    echo "Default credentials: neko / admin"
-                    ;;
-                  down)
-                    echo "Stopping Neko browser service..."
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" down
-                    ;;
-                  restart)
-                    echo "Restarting Neko browser service..."
-                    ensure_colima
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" restart
-                    ;;
-                  pull)
-                    echo "Pulling latest Neko image..."
-                    ensure_colima
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" pull
-                    ;;
-                  logs)
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" logs -f ''${2:-}
-                    ;;
-                  ps)
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" ps
-                    ;;
-                  status)
-                    echo "=== Colima Status ==="
-                    if ${pkgs.colima}/bin/colima status >/dev/null 2>&1; then
-                      ${pkgs.colima}/bin/colima status
-                    else
-                      echo "Colima not running"
-                    fi
-                    echo ""
-                    echo "=== Neko Service ==="
-                    ensure_colima
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" ps
-                    ;;
-                  update)
-                    echo "Updating Neko service (pull + restart)..."
-                    ensure_colima
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" pull
-                    ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" up -d
-                    ;;
-                  run-docker)
-                    echo "Running Neko with direct docker command..."
-                    ensure_colima
-                    bash "$COMPOSE_FILE"
-                    ;;
-                  *)
-                    echo "Usage: neko-services {up|down|restart|pull|logs|ps|status|update|run-docker}"
-                    echo ""
-                    echo "Commands:"
-                    echo "  up         - Start Neko browser service"
-                    echo "  down       - Stop Neko browser service"
-                    echo "  restart    - Restart Neko browser service"
-                    echo "  pull       - Pull latest Neko image"
-                    echo "  logs       - Follow logs"
-                    echo "  ps         - Show running containers"
-                    echo "  status     - Show Colima and service status"
-                    echo "  update     - Pull latest image and restart service"
-                    echo "  run-docker - Run using direct docker command"
-                    echo ""
-                    echo "Neko browser will be available at: http://localhost:8080"
-                    echo "Default credentials: neko / admin (or set NEKO_USER/NEKO_PASS)"
-                    exit 1
-                    ;;
+                  up) echo "Starting Neko..."; ensure_colima; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" up -d ;;
+                  down) ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" down ;;
+                  restart) ensure_colima; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" restart ;;
+                  pull) ensure_colima; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" pull ;;
+                  logs) ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" logs -f ''${2:-} ;;
+                  ps) ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" ps ;;
+                  status) if ${pkgs.colima}/bin/colima status >/dev/null 2>&1; then ${pkgs.colima}/bin/colima status; else echo "Colima not running"; fi; ensure_colima; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" ps ;;
+                  update) ensure_colima; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" pull; ${pkgs.docker-compose}/bin/docker-compose -f "$COMPOSE_FILE" up -d ;;
+                  run-docker) ensure_colima; bash "$COMPOSE_FILE" ;;
+                  *) echo "Usage: neko-services {up|down|restart|pull|logs|ps|status|update|run-docker}"; exit 1 ;;
                 esac
               '')
             ];
-
             shellHook = ''
               echo "Neko Docker environment loaded!"
-              echo "Available commands:"
-              echo "  neko-services up    - Start Neko browser"
-              echo "  neko-services down  - Stop Neko browser"
-              echo "  neko-services logs  - View logs"
-              echo "  neko-services status - Check status"
-              echo ""
-              echo "Neko will be available at: http://localhost:8080"
-
-              # Set Docker host for Colima
+              echo "Neko at http://localhost:8080"
               export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
-
-              # Set up npm for codex
               export NPM_CONFIG_PREFIX=$PWD/.npm-global
               export PATH=$NPM_CONFIG_PREFIX/bin:$PATH
-
-              # Install codex if not present
               if [ ! -x "$NPM_CONFIG_PREFIX/bin/codex" ]; then
                 echo "Installing OpenAI Codex CLI..."
                 npm install -g @openai/codex
               fi
+            '';
+          };
+
+          # === NEW: CPU-optimized shell (znver2) ===
+          cpu-opt = pkgs.mkShell {
+            buildInputs = [ pkgs.ffmpeg pkgs.pkgconf pkgs.libvpx pkgs.just pyEnvOpt ];
+            shellHook = ''
+              ${loadDotenv}
+              ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+                # Pull in znver2 flags only on Linux
+                source ${znver2File}
+                echo "[cpu-opt] Using znver2 flags: $NIX_CFLAGS_COMPILE"
+              ''}
+            '';
+          };
+
+          # === NEW: GPU-optimized shell (znver2 + sm_86) ===
+          gpu-opt = pkgs.mkShell {
+            packages = with pkgs; [
+              ffmpeg pkgconf libvpx just
+              cuda.cudatoolkit cuda.cudnn cuda.nccl
+              pyEnvOpt
+              git curl wget
+            ];
+            shellHook = ''
+              ${loadDotenv}
+              ${pkgs.lib.optionalString pkgs.stdenv.isLinux "source ${znver2File}"}
+              ${cudaEnv}
+              export TORCH_CUDA_ARCH_LIST=''${TORCH_CUDA_ARCH_LIST:-8.6}
+              echo "[gpu-opt] TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
             '';
           };
         }
@@ -309,5 +196,104 @@ PY
     in
     {
       devShells = devShellsBySystem;
+
+      # --- Docker images for x86_64-linux ---
+      packages.x86_64-linux =
+        let
+          pkgs = import nixpkgs {
+            system = "x86_64-linux";
+            config.allowUnfree = true;
+            config.cudaSupport = true;
+            overlays = [
+              (import ./overlays/pylibsrtp.nix)
+              (import ./overlays/aioice.nix)
+              (import ./overlays/aiortc.nix)
+              (import ./overlays/znver2-flags.nix)
+              ml-pkgs.overlays.torch-family
+            ];
+          };
+          cuda = pkgs.cudaPackages_12_8;
+
+          pyEnvGeneric = pkgs.python3.withPackages (ps: [
+            ps."torch-bin" ps."torchvision-bin" ps."torchaudio-bin"
+            ps.transformers (ps.accelerate.override { torch = ps."torch-bin"; })
+            ps.pillow ps.websockets ps."prometheus-client" ps.av
+            pkgs.python3Packages.pylibsrtp
+            pkgs.python3Packages.aioice
+            pkgs.python3Packages.aiortc
+            ps.numpy ps.scipy ps.requests ps.setuptools ps.wheel
+          ]);
+
+          pyEnvOpt = pyEnvGeneric; # flip to from-source if desired
+
+          runnerGeneric = pkgs.writeShellScriptBin "neko-agent" ''
+            exec ${pyEnvGeneric}/bin/python ${./src/agent.py} "$@"
+          '';
+          runnerOpt = pkgs.writeShellScriptBin "neko-agent" ''
+            exec ${pyEnvOpt}/bin/python ${./src/agent.py} "$@"
+          '';
+
+          baseEnv = [
+            "PYTHONUNBUFFERED=1"
+            "NEKO_LOGLEVEL=INFO"
+          ];
+        in
+        {
+          # Portable CUDA image (includes PTX: works on >8.6, slower first start)
+          neko-agent-docker-generic = pkgs.dockerTools.buildImage {
+            name = "neko-agent:cuda12.8-generic";
+            contents = [
+              runnerGeneric pyEnvGeneric
+              cuda.cudatoolkit cuda.cudnn cuda.nccl
+              pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
+              pkgs.bashInteractive
+            ];
+            config = {
+              Env = baseEnv ++ [
+                "CUDA_HOME=${cuda.cudatoolkit}"
+                "LD_LIBRARY_PATH=${cuda.cudatoolkit}/lib64:${cuda.cudnn}/lib"
+                "CUDA_MODULE_LOADING=LAZY"
+                "TORCH_CUDA_ARCH_LIST=8.6+PTX"
+              ];
+              WorkingDir = "/workspace";
+              Entrypoint = [ "${runnerGeneric}/bin/neko-agent" ];
+            };
+          };
+
+          # Optimized CUDA image (sm_86 only + znver2 flags)
+          neko-agent-docker-opt = pkgs.dockerTools.buildImage {
+            name = "neko-agent:cuda12.8-sm86-v3";
+            contents = [
+              runnerOpt pyEnvOpt
+              cuda.cudatoolkit cuda.cudnn cuda.nccl
+              pkgs.ffmpeg pkgs.libvpx pkgs.pkgconf pkgs.just
+              pkgs.bashInteractive
+              (pkgs.writeShellScriptBin "neko-znver2-env" "source ${pkgs.nekoZnver2Env}; exec \"$@\"")
+            ];
+            config = {
+              Env = baseEnv ++ [
+                "CUDA_HOME=${cuda.cudatoolkit}"
+                "LD_LIBRARY_PATH=${cuda.cudatoolkit}/lib64:${cuda.cudnn}/lib"
+                "CUDA_MODULE_LOADING=LAZY"
+                "TORCH_CUDA_ARCH_LIST=8.6"
+                "NIX_CFLAGS_COMPILE=-O3 -pipe -march=znver2 -mtune=znver2 -fno-plt"
+                "RUSTFLAGS=-C target-cpu=znver2 -C target-feature=+sse2,+sse4.2,+avx,+avx2,+fma,+bmi1,+bmi2 -C link-arg=-Wl,-O1 -C link-arg=--as-needed"
+              ];
+              WorkingDir = "/workspace";
+              Entrypoint = [ "${runnerOpt}/bin/neko-agent" ];
+            };
+          };
+        };
+
+      # helper to build both images
+      apps.x86_64-linux.build-images = {
+        type = "app";
+        program = toString (import nixpkgs { system = "x86_64-linux"; }).writeShellScript "build-images" ''
+          set -euo pipefail
+          nix build .#neko-agent-docker-generic
+          nix build .#neko-agent-docker-opt
+          echo "Images built."
+        '';
+      };
     };
 }

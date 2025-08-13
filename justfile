@@ -104,3 +104,57 @@ clean:
     rm -f tmp/frame.png
     rm -f tmp/neko1.log
     rm -f tmp/*.tmp
+
+# === NEW: Optimized development shells ===
+
+# CPU-optimized shell (znver2 flags)
+cpu-opt:
+    nix develop .#cpu-opt
+
+# GPU-optimized shell (znver2 + CUDA sm_86)
+gpu-opt:
+    NIXPKGS_ALLOW_UNFREE=1 nix run --impure github:nix-community/nixGL#nixGLNvidia -- nix develop .#gpu-opt
+
+# === NEW: Docker image management ===
+
+# Build both Docker images
+images:
+    nix build .#neko-agent-docker-generic .#neko-agent-docker-opt
+
+# Build generic Docker image (portable)
+docker-build-generic:
+    nix build .#neko-agent-docker-generic
+
+# Build optimized Docker image (znver2 + sm_86)
+docker-build-optimized:
+    nix build .#neko-agent-docker-opt
+
+# Run generic Docker image (requires NVIDIA Container Toolkit)
+docker-run-generic:
+    #!/usr/bin/env bash
+    echo "Loading generic CUDA image..."
+    docker load < result
+    echo "Running neko-agent:cuda12.8-generic with GPU support..."
+    docker run --rm --gpus all \
+        -e NVIDIA_VISIBLE_DEVICES=all \
+        -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+        -e NEKO_WS="${NEKO_WS:-}" \
+        -e NEKO_LOGLEVEL="${NEKO_LOGLEVEL:-INFO}" \
+        neko-agent:cuda12.8-generic
+
+# Run optimized Docker image (requires NVIDIA Container Toolkit)  
+docker-run-optimized:
+    #!/usr/bin/env bash
+    echo "Loading optimized CUDA image..."
+    docker load < result
+    echo "Running neko-agent:cuda12.8-sm86-v3 with GPU support..."
+    docker run --rm --gpus all \
+        -e NVIDIA_VISIBLE_DEVICES=all \
+        -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+        -e NEKO_WS="${NEKO_WS:-}" \
+        -e NEKO_LOGLEVEL="${NEKO_LOGLEVEL:-INFO}" \
+        neko-agent:cuda12.8-sm86-v3
+
+# Build all images using Nix app
+build-images:
+    nix run .#build-images

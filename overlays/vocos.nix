@@ -13,6 +13,10 @@ self: super: {
       };
 
       propagatedBuildInputs = with super.python3Packages; [
+        (encodec.override { 
+          torch = super.python3Packages."torch-bin";
+          torchaudio = super.python3Packages."torchaudio-bin";
+        })
         librosa
         numpy
         omegaconf

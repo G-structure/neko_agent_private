@@ -9,13 +9,19 @@
   outputs = { self, nixpkgs, ml-pkgs }:
     let
       supportedSystems = [ "x86_64-linux" "aarch64-darwin" ];
-      
+
       # Common overlays used throughout
       nekoOverlays = [
         (import ./overlays/pylibsrtp.nix)
         (import ./overlays/aioice.nix)
         (import ./overlays/aiortc.nix)
         (import ./overlays/streaming.nix)
+        (import ./overlays/cached-path.nix)
+        (import ./overlays/ema-pytorch.nix)
+        (import ./overlays/vocos.nix)
+        (import ./overlays/transformers-stream-generator.nix)
+        (import ./overlays/bitsandbytes.nix)
+        (import ./overlays/f5-tts.nix)
         (import ./overlays/znver2-flags.nix)   # provides pkgs.nekoZnver2Env
         ml-pkgs.overlays.torch-family
       ];
@@ -30,7 +36,7 @@
         curl
         wget
       ];
-      
+
       devShellsBySystem = nixpkgs.lib.genAttrs supportedSystems (system:
         let
           pkgs = import nixpkgs {
@@ -90,6 +96,7 @@
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
             pkgs.python3Packages.streaming
+            pkgs.python3Packages.f5-tts
             ps.numpy
             ps.scipy
             ps.requests
@@ -122,6 +129,7 @@
               pkgs.python3Packages.aioice
               pkgs.python3Packages.aiortc
               pkgs.python3Packages.streaming
+              pkgs.python3Packages.f5-tts
               (pkgs.python3.withPackages (ps: with ps; [
                 transformers
                 torch
@@ -166,6 +174,17 @@ try:
 except Exception as e:
     print("Torch check:", e)
 PY
+              ${npmAITools}
+            '';
+          };
+
+          ai = pkgs.mkShell {
+            packages = commonSystemPackages ++ [
+              pkgs.nodejs_20
+              pkgs.nodePackages.npm
+            ];
+            shellHook = ''
+              ${loadDotenv}
               ${npmAITools}
             '';
           };
@@ -273,6 +292,7 @@ PY
             pkgs.python3Packages.aioice
             pkgs.python3Packages.aiortc
             pkgs.python3Packages.streaming
+            pkgs.python3Packages.f5-tts
             ps.numpy
             ps.scipy
             ps.requests

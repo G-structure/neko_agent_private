@@ -566,7 +566,9 @@ class YAPAudioTrack(MediaStreamTrack):
     async def recv(self) -> av.AudioFrame:
         samples = self.q.pull(self.frame_samples)  # (N, C) int16
         layout = "mono" if samples.shape[1] == 1 else "stereo"
-        frame = av.AudioFrame.from_ndarray(samples, format="s16", layout=layout)
+        # Reshape for packed format: (N, C) -> (1, N*C) with interleaved channels
+        packed_samples = samples.reshape(1, -1)
+        frame = av.AudioFrame.from_ndarray(packed_samples, format="s16", layout=layout)
         frame.sample_rate = self.q.sr
         frame.time_base = Fraction(1, self.q.sr)
         frame.pts = self._pts

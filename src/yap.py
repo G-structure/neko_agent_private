@@ -581,7 +581,7 @@ class F5Synth:
     def __init__(self, logger: logging.Logger):
         self._log = logger
         try:
-            from f5_tts.infer.api import F5TTS  # type: ignore
+            from f5_tts.api import F5TTS  # type: ignore
             from f5_tts.infer.utils_infer import remove_silence_for_generated_wav  # type: ignore
         except Exception as e:  # pragma: no cover
             self._log.error("F5-TTS not importable: %s\nInstall SWivid/F5-TTS.", e)

@@ -94,6 +94,15 @@ except Exception as e:
 # Configuration / Env
 # -----------------------
 def env_bool(name: str, default: bool) -> bool:
+    """Parse environment variable as boolean.
+    
+    Converts environment variable values to boolean, supporting both numeric
+    (0/1) and string representations (true/false, yes/no, on/off).
+    
+    :param name: Environment variable name to read
+    :param default: Default value if environment variable is not set
+    :return: Boolean value parsed from environment variable or default
+    """
     val = os.environ.get(name, str(int(default)))
     try:
         return bool(int(val))
@@ -133,9 +142,20 @@ log = logging.getLogger("capture")
 # Helpers / Types
 # -----------------------
 def now_iso() -> str:
+    """Return current UTC time in ISO 8601 format.
+    
+    :return: Current UTC timestamp as ISO 8601 string (YYYY-MM-DDTHH:MM:SS)
+    """
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
 def safe_mkdir(p: str) -> None:
+    """Create directory and any missing parent directories.
+    
+    Safe directory creation that won't fail if the directory already exists
+    and will create any missing parent directories in the path.
+    
+    :param p: Directory path to create
+    """
     pathlib.Path(p).mkdir(parents=True, exist_ok=True)
 
 @dataclass
@@ -152,6 +172,11 @@ class EpisodeBuffer:
     _closed: bool = field(default=False)
 
     def __post_init__(self):
+        """Initialize episode buffer directory structure.
+        
+        Creates the root directory, frames subdirectory, and initializes
+        the actions.ndjson file for storing action annotations.
+        """
         safe_mkdir(self.root)
         self.frames_dir = os.path.join(self.root, "frames")
         safe_mkdir(self.frames_dir)
@@ -160,6 +185,14 @@ class EpisodeBuffer:
             pass
 
     def add_frame(self, jpg_bytes: bytes, ts: float) -> None:
+        """Add a frame to the episode buffer.
+        
+        Stores the JPEG frame data to disk and updates the frame index.
+        Does nothing if the episode buffer has been closed.
+        
+        :param jpg_bytes: JPEG image data as bytes
+        :param ts: Timestamp when the frame was captured
+        """
         if self._closed:
             return
         name = f"{self.frames_idx:06d}.jpg"
@@ -172,6 +205,15 @@ class EpisodeBuffer:
         self.frames_idx += 1
 
     def add_action(self, action: Dict[str, Any], ts: float, raw: Optional[str] = None) -> None:
+        """Add an action record to the episode buffer.
+        
+        Stores an action annotation with timestamp to the actions.ndjson file.
+        Does nothing if the episode buffer has been closed.
+        
+        :param action: Parsed action data as dictionary
+        :param ts: Timestamp when the action occurred
+        :param raw: Optional raw string representation of the action
+        """
         if self._closed:
             return
         rec = {"ts": ts, "action": action}
@@ -181,6 +223,15 @@ class EpisodeBuffer:
             f.write((json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
 
     def finalize_zip_bytes(self, ended_at: Optional[str] = None, agent_meta: Optional[Dict[str,Any]] = None) -> bytes:
+        """Finalize the episode and return ZIP archive as bytes.
+        
+        Creates a ZIP archive containing all episode data: metadata, frames,
+        frame index, and actions. Cleans up temporary files after packaging.
+        
+        :param ended_at: Optional end timestamp (defaults to current time)
+        :param agent_meta: Optional agent metadata to include
+        :return: Complete episode data as ZIP archive bytes
+        """
         if self._closed:
             return b""
         self._closed = True
@@ -237,13 +288,23 @@ def make_mds_writer(local_out: str,
                     compression: Optional[str],
                     shard_size: str,
                     hashes: List[str]) -> MDSWriter:
-    """
-    Configure an MDSWriter for per-episode records.
-
-    Notes on remote uploads (S3, GCS, Azure, etc):
-    - If `out` points to a remote directory or a (local, remote) tuple, MDSWriter will
-      stage locally and upload shards to the remote. Credentials via cloud env vars.
-      S3-compatibles can be targeted with S3_ENDPOINT_URL.
+    """Configure an MDSWriter for per-episode training records.
+    
+    Creates a MosaicML Streaming writer configured for episode data
+    with ZIP payloads. Supports local-only or local+remote storage
+    with optional remote upload to S3-compatible endpoints.
+    
+    :param local_out: Local directory for MDS shards
+    :param remote_out: Optional remote URI (e.g., s3://bucket/prefix)
+    :param keep_local: Whether to keep local shards when uploading remotely
+    :param compression: Compression algorithm (e.g., 'zstd:6')
+    :param shard_size: Size limit before rolling shards (e.g., '512mb')
+    :param hashes: List of hash algorithms for integrity checking
+    :return: Configured MDSWriter instance
+    
+    .. note::
+       For remote uploads, use standard AWS environment variables.
+       S3-compatible endpoints can be configured with S3_ENDPOINT_URL.
     """
     columns = {
         "episode_id": "str",
@@ -279,7 +340,24 @@ def make_mds_writer(local_out: str,
 # Neko client (REST + WS)
 # -----------------------
 class NekoSession:
+    """Neko WebSocket client session manager.
+    
+    Handles authentication, WebSocket connections, and message queuing
+    for communication with a Neko server. Supports both REST login
+    and direct WebSocket URL connection methods.
+    
+    :param base_url: Base URL for REST API (e.g., https://host)
+    :param ws_url: Direct WebSocket URL (optional, alternative to REST)
+    :param user: Username for REST authentication
+    :param password: Password for REST authentication
+    """
+    
     def __init__(self, base_url: Optional[str], ws_url: Optional[str], user: Optional[str], password: Optional[str]):
+        """Initialize Neko session with connection parameters.
+        
+        Sets up the session state, HTTP client, and message queues
+        for WebSocket communication.
+        """
         self.base_url = base_url.rstrip("/") if base_url else ""
         self.ws_url = ws_url or ""
         self.user = user
@@ -297,6 +375,13 @@ class NekoSession:
         self.system_q: "queue.Queue[Dict[str,Any]]" = queue.Queue(maxsize=2048)
 
     def login_if_needed(self) -> None:
+        """Perform REST login if WebSocket URL is not already set.
+        
+        Authenticates with the Neko server using username/password
+        and constructs the WebSocket URL with the returned token.
+        
+        :raises RuntimeError: If credentials are missing or login fails
+        """
         if self.ws_url:
             return
         if not (self.base_url and self.user and self.password):
@@ -318,13 +403,26 @@ class NekoSession:
         log.info("REST login ok; WS=%s", self.ws_url.split("?")[0] + "?token=***")
 
     def _auth_headers(self) -> Dict[str,str]:
+        """Build HTTP headers with authentication token if available.
+        
+        :return: Dictionary of HTTP headers including authorization if token exists
+        """
         hdrs = {"Accept": "*/*", "User-Agent": "capture.py/1.0"}
         if self.token:
             hdrs["Authorization"] = f"Bearer {self.token}"
         return hdrs
 
     def poll_screenshot(self, fps: float, quality: int, on_frame) -> None:
-        """HTTP poll /api/room/screen/shot.jpg and push bytes to callback."""
+        """Poll screenshot endpoint at specified FPS and call frame callback.
+        
+        Continuously fetches JPEG screenshots from the Neko server's
+        /api/room/screen/shot.jpg endpoint and calls the provided callback
+        with the image data and timestamp.
+        
+        :param fps: Frames per second to poll at
+        :param quality: JPEG quality (0-100) for the screenshots
+        :param on_frame: Callback function(jpg_bytes, timestamp)
+        """
         if not self.base_url:
             # Derive base from ws_url
             # ws(s)://host/api/ws?token= -> http(s)://host
@@ -361,7 +459,12 @@ class NekoSession:
             log.info("Screenshot poller exiting.")
 
     async def _ws_loop(self) -> None:
-        """WebSocket receiver → queues."""
+        """WebSocket message receiver loop.
+        
+        Connects to the WebSocket and continuously receives messages,
+        routing them to appropriate queues based on event type.
+        System events go to system_q, chat events go to chat_q.
+        """
         async with websockets.connect(self.ws_url, ping_interval=30, ping_timeout=60, max_size=10_000_000) as ws:
             self._ws = ws
             async for raw in ws:
@@ -376,12 +479,22 @@ class NekoSession:
                     self._put(self.chat_q, msg)
 
     def start_ws(self) -> None:
+        """Start WebSocket connection in a background thread.
+        
+        Performs login if needed and starts the WebSocket receiver
+        thread for continuous message processing.
+        """
         self.login_if_needed()
         t = threading.Thread(target=self._run_ws_thread, name="ws-recv", daemon=True)
         t.start()
         self._ws_thread = t
 
     def _run_ws_thread(self):
+        """WebSocket thread entry point with reconnection logic.
+        
+        Runs the async WebSocket loop in a synchronous thread context,
+        automatically reconnecting on failures with exponential backoff.
+        """
         import asyncio
         tries = 0
         while not self.stop_event.is_set():
@@ -394,10 +507,19 @@ class NekoSession:
                 time.sleep(min(30, 1.5 * tries))
 
     def stop(self) -> None:
+        """Signal all threads to stop gracefully."""
         self.stop_event.set()
 
     @staticmethod
     def _put(q: "queue.Queue[Dict[str,Any]]", msg: Dict[str,Any]) -> None:
+        """Put message into queue with overflow protection.
+        
+        Attempts to put message in queue, dropping oldest message
+        if queue is full to prevent blocking.
+        
+        :param q: Target queue for the message
+        :param msg: Message dictionary to enqueue
+        """
         try:
             q.put_nowait(msg)
         except queue.Full:
@@ -418,6 +540,20 @@ STOP_RE       = re.compile(r"^/stop\s*$", re.IGNORECASE)
 ACTION_RE     = re.compile(r"^Action:\s*(\{.*\})\s*$", re.DOTALL)
 
 class Capture:
+    """Training data capture orchestrator for Neko sessions.
+    
+    Manages the complete capture workflow: listens for chat commands
+    to start/stop episodes, captures screenshots at regular intervals,
+    parses action annotations, and writes complete episodes to MDS shards.
+    
+    :param neko: NekoSession for WebSocket and screenshot access
+    :param writer: MDSWriter for writing training data shards
+    :param fps: Screenshot capture framerate
+    :param jpeg_quality: JPEG quality for screenshots (0-100)
+    :param min_frames: Minimum frames required to save an episode
+    :param episode_timeout: Timeout in seconds to auto-end episodes
+    """
+    
     def __init__(self,
                  neko: NekoSession,
                  writer: MDSWriter,
@@ -425,6 +561,11 @@ class Capture:
                  jpeg_quality: int = CAPTURE_JPEG_QUALITY,
                  min_frames: int = CAPTURE_MIN_FRAMES,
                  episode_timeout: int = CAPTURE_EP_TIMEOUT):
+        """Initialize capture orchestrator with dependencies and configuration.
+        
+        Sets up the capture system with Neko session, MDS writer,
+        and capture parameters for frame rate, quality, and timeouts.
+        """
         self.neko = neko
         self.writer = writer
         self.fps = fps
@@ -439,6 +580,13 @@ class Capture:
 
     # --- Episode lifecycle ---
     def _begin_episode(self, task_text: str) -> None:
+        """Start a new episode capture session.
+        
+        Creates a new EpisodeBuffer with unique ID and temporary directory,
+        then starts the screenshot polling thread to capture frames.
+        
+        :param task_text: Description of the task being performed
+        """
         if self._ep:
             log.warning("Episode already running; ignoring new start.")
             return
@@ -457,6 +605,13 @@ class Capture:
         self._poll_thread.start()
 
     def _end_episode(self, reason: str) -> None:
+        """End the current episode capture session.
+        
+        Stops the screenshot polling thread, finalizes the episode data,
+        and writes it to the MDS shard if it meets minimum frame requirements.
+        
+        :param reason: Reason for ending (e.g., 'stopped', 'timeout', 'shutdown')
+        """
         if not self._ep:
             return
         ep = self._ep
@@ -489,6 +644,11 @@ class Capture:
 
     @staticmethod
     def _count_ndjson(path: str) -> int:
+        """Count the number of lines in an NDJSON file.
+        
+        :param path: Path to the NDJSON file
+        :return: Number of lines in the file, or 0 if file doesn't exist
+        """
         if not os.path.exists(path):
             return 0
         n = 0
@@ -499,6 +659,11 @@ class Capture:
 
     @staticmethod
     def _frames_count_from_zip(zip_bytes: bytes) -> int:
+        """Count the number of frame images in a ZIP archive.
+        
+        :param zip_bytes: ZIP archive bytes containing episode data
+        :return: Number of .jpg files in the frames/ directory, or 0 on error
+        """
         try:
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
                 names = [n for n in zf.namelist() if n.startswith("frames/") and n.endswith(".jpg")]
@@ -508,18 +673,35 @@ class Capture:
 
     # --- Data sinks ---
     def _on_frame(self, jpg: bytes, ts: float) -> None:
+        """Handle incoming frame data from screenshot polling.
+        
+        :param jpg: JPEG image data as bytes
+        :param ts: Timestamp when the frame was captured
+        """
         if not self._ep:
             return
         self._ep.add_frame(jpg, ts)
         self._ep_last_ts = ts
 
     def _on_action(self, act: Dict[str,Any], ts: float, raw: Optional[str]) -> None:
+        """Handle incoming action annotation from chat messages.
+        
+        :param act: Parsed action dictionary
+        :param ts: Timestamp when the action was received
+        :param raw: Optional raw string representation of the action
+        """
         if not self._ep:
             return
         self._ep.add_action(act, ts, raw)
 
     # --- Event loop (WS) ---
     def run(self) -> None:
+        """Main capture event loop.
+        
+        Starts WebSocket connection, waits for screen size initialization,
+        then processes chat messages to detect episode boundaries and
+        action annotations. Handles timeouts and graceful shutdown.
+        """
         self.neko.start_ws()
         log.info("Waiting for system/init to learn screen size…")
         screen_w, screen_h = 0, 0
@@ -605,6 +787,14 @@ class Capture:
 
     @staticmethod
     def _parse_action_json(raw: str) -> Optional[Dict[str,Any]]:
+        """Parse action JSON string with fallback to Python literal parsing.
+        
+        Attempts to parse JSON first, then falls back to ast.literal_eval
+        for Python-style dictionaries with single quotes.
+        
+        :param raw: Raw action string to parse
+        :return: Parsed action dictionary or None if parsing fails
+        """
         try:
             return json.loads(raw)
         except Exception:
@@ -620,6 +810,14 @@ class Capture:
 # CLI
 # -----------------------
 def parse_args(argv: Optional[List[str]] = None):
+    """Parse command line arguments for capture tool.
+    
+    Configures argument parser with connection, output, and capture
+    parameter groups. Falls back to environment variables for defaults.
+    
+    :param argv: Optional argument list (defaults to sys.argv)
+    :return: Parsed arguments namespace
+    """
     import argparse
     p = argparse.ArgumentParser("capture", description="Neko training capture → Mosaic Streaming (MDS)")
     g_conn = p.add_argument_group("Connection")
@@ -647,6 +845,14 @@ def parse_args(argv: Optional[List[str]] = None):
     return args
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Main entry point for capture application.
+    
+    Parses command line arguments, configures logging and signal handlers,
+    initializes Neko session and MDS writer, then runs the capture loop.
+    
+    :param argv: Optional command line arguments (defaults to sys.argv)
+    :return: Exit code (0 for success)
+    """
     args = parse_args(argv)
     logging.getLogger().setLevel(args.loglevel.upper())
 

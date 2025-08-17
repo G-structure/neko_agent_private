@@ -87,7 +87,7 @@ AUDIO_DEFAULT = True
 @dataclass
 class Settings:
     """Centralized configuration settings loaded from environment variables.
-    
+
     This class follows 12-Factor App principles by reading all configuration
     from environment variables once at startup rather than throughout the code.
     """
@@ -95,7 +95,7 @@ class Settings:
     repo_id: str
     size_shortest_edge: int
     size_longest_edge: int
-    
+
     # Network configuration
     default_ws: str
     neko_ice_policy: str
@@ -103,7 +103,7 @@ class Settings:
     neko_turn_url: Optional[str]
     neko_turn_user: Optional[str]
     neko_turn_pass: Optional[str]
-    
+
     # Agent behavior
     max_steps: int
     audio_default: bool
@@ -111,29 +111,32 @@ class Settings:
     neko_rtcp_keepalive: bool
     force_exit_guard_ms: int
     neko_skip_initial_frames: int
-    
+
     # Logging configuration
     log_level: str
     log_file: Optional[str]
     log_format: str  # 'text' or 'json'
-    
+
     # Paths and storage
     frame_save_path: Optional[str]
     click_save_path: Optional[str]
     offload_folder: str
-    
+
     # Metrics configuration
     metrics_port: int  # Uses $PORT with fallback to NEKO_METRICS_PORT
-    
+
     # Other settings
     run_id: Optional[str]
-    
+
     @classmethod
     def from_env(cls) -> 'Settings':
         """Load settings from environment variables.
-        
+
         Uses $PORT with fallback to NEKO_METRICS_PORT for metrics server port.
         Resolves relative paths for frame/click saving to use /tmp/neko-agent/.
+
+        :return: Settings instance populated from environment variables
+        :rtype: Settings
         """
         # Handle metrics port: $PORT takes priority over NEKO_METRICS_PORT
         port = os.environ.get("PORT")
@@ -144,17 +147,17 @@ class Settings:
                 metrics_port = int(os.environ.get("NEKO_METRICS_PORT", "9000"))
         else:
             metrics_port = int(os.environ.get("NEKO_METRICS_PORT", "9000"))
-        
+
         # Handle frame/click save paths - use /tmp/neko-agent/ for relative paths
         frame_save_path = os.environ.get("FRAME_SAVE_PATH")
         click_save_path = os.environ.get("CLICK_SAVE_PATH")
-        
+
         if frame_save_path and not os.path.isabs(frame_save_path):
             frame_save_path = f"/tmp/neko-agent/{frame_save_path}"
-        
+
         if click_save_path and not os.path.isabs(click_save_path):
             click_save_path = f"/tmp/neko-agent/{click_save_path}"
-        
+
         return cls(
             repo_id=os.environ.get("REPO_ID", "showlab/ShowUI-2B"),
             size_shortest_edge=int(os.environ.get("SIZE_SHORTEST_EDGE", "224")),
@@ -180,14 +183,17 @@ class Settings:
             metrics_port=metrics_port,
             run_id=os.environ.get("NEKO_RUN_ID"),
         )
-    
+
     def validate(self) -> List[str]:
         """Validate configuration settings and return list of errors.
-        
+
         Used by --healthcheck flag to validate configuration.
+
+        :return: List of validation error messages, empty if valid
+        :rtype: List[str]
         """
         errors = []
-        
+
         if self.size_shortest_edge <= 0:
             errors.append("SIZE_SHORTEST_EDGE must be positive")
         if self.size_longest_edge <= 0:
@@ -204,7 +210,7 @@ class Settings:
             errors.append("NEKO_LOG_FORMAT must be 'text' or 'json'")
         if self.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             errors.append("NEKO_LOGLEVEL must be valid logging level")
-        
+
         return errors
 
 # ----------------------
@@ -212,14 +218,21 @@ class Settings:
 # ----------------------
 def setup_logging(settings: Settings) -> logging.Logger:
     """Configure logging based on settings.
-    
-    Supports both text and JSON logging formats based on NEKO_LOG_FORMAT.
+
+    Sets up both console and optional file logging with format determined by
+    the log_format setting. Clears any existing handlers and configures
+    new ones with appropriate formatters.
+
+    :param settings: Configuration settings containing log format, level, and file path
+    :type settings: Settings
+    :return: Configured logger instance
+    :rtype: logging.Logger
     """
     # Clear any existing handlers
     root_logger = logging.getLogger()
     for handler in root_logger.handlers[:]:
         root_logger.removeHandler(handler)
-    
+
     # Configure format based on settings
     if settings.log_format == "json":
         formatter = JsonFormatter()
@@ -228,13 +241,13 @@ def setup_logging(settings: Settings) -> logging.Logger:
             '[%(asctime)s] %(name)-12s %(levelname)-7s - %(message)s',
             datefmt='%H:%M:%S'
         )
-    
+
     # Setup console handler
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
     root_logger.addHandler(console_handler)
     root_logger.setLevel(settings.log_level.upper())
-    
+
     # Setup file handler if specified
     if settings.log_file:
         try:
@@ -243,21 +256,21 @@ def setup_logging(settings: Settings) -> logging.Logger:
             root_logger.addHandler(file_handler)
         except Exception as e:
             print(f"Failed to set up file logging to {settings.log_file}: {e}", file=sys.stderr)
-    
+
     # Configure third-party logger levels
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("aiortc").setLevel(logging.WARNING)
     logging.getLogger("aioice").setLevel(logging.WARNING)
     logging.getLogger("asyncio").setLevel(logging.ERROR)
-    
+
     logger = logging.getLogger("neko_agent")
-    
+
     # Log frame/click saving configuration if enabled
     if settings.frame_save_path:
         logger.info("Frame saving enabled: %s", settings.frame_save_path)
         # Ensure directory exists
         os.makedirs(os.path.dirname(settings.frame_save_path) or '/tmp/neko-agent', exist_ok=True)
-    
+
     if settings.click_save_path:
         logger.info("Click action saving enabled: %s", settings.click_save_path)
         # Ensure directory exists
@@ -266,24 +279,31 @@ def setup_logging(settings: Settings) -> logging.Logger:
             os.makedirs(dir_path, exist_ok=True)
         else:
             os.makedirs('/tmp/neko-agent', exist_ok=True)
-    
+
     return logger
 
 class JsonFormatter(logging.Formatter):
     """JSON formatter for structured logging."""
-    
+
     def format(self, record: logging.LogRecord) -> str:
+        """Format log record as JSON string.
+
+        :param record: Log record to format
+        :type record: logging.LogRecord
+        :return: JSON formatted log string
+        :rtype: str
+        """
         log_entry = {
             'timestamp': self.formatTime(record, self.datefmt),
             'level': record.levelname,
             'logger': record.name,
             'message': record.getMessage(),
         }
-        
+
         # Add exception info if present
         if record.exc_info:
             log_entry['exception'] = self.formatException(record.exc_info)
-        
+
         # Add extra fields
         for key, value in record.__dict__.items():
             if key not in ('name', 'msg', 'args', 'levelname', 'levelno', 'pathname', 'filename',
@@ -291,7 +311,7 @@ class JsonFormatter(logging.Formatter):
                           'created', 'msecs', 'relativeCreated', 'thread', 'threadName',
                           'processName', 'process', 'getMessage', 'message'):
                 log_entry[key] = value
-        
+
         return json.dumps(log_entry)
 
 # ----------------------
@@ -400,7 +420,7 @@ def name_keysym(name: str) -> int:
     with the original name and a capitalized version as fallbacks.
 
     :param name: The key name or character to convert. Can be a single character
-                 (e.g., 'a', 'A', ' ') or a multi-character key name 
+                 (e.g., 'a', 'A', ' ') or a multi-character key name
                  (e.g., 'Enter', 'Ctrl', 'F1').
     :type name: str
     :return: The X11 keysym integer code. Returns 0 if no mapping is found
@@ -438,10 +458,14 @@ def resize_and_validate_image(image: Image.Image, settings: Settings, logger: lo
     for high-quality downscaling. The resize operation is timed and logged to
     Prometheus metrics for monitoring performance.
 
-    :param image: The PIL Image to resize and validate.
+    :param image: The PIL Image to resize and validate
     :type image: Image.Image
+    :param settings: Configuration settings containing size limits
+    :type settings: Settings
+    :param logger: Logger instance for recording resize operations
+    :type logger: logging.Logger
     :return: The original image if within size limits, or a resized copy if the
-             longest edge exceeded ``SIZE_LONGEST_EDGE``.
+             longest edge exceeded ``SIZE_LONGEST_EDGE``
     :rtype: Image.Image
     """
     ow,oh = image.size
@@ -464,12 +488,14 @@ def save_atomic(img: Image.Image, path: str, logger: logging.Logger) -> None:
     the file is either fully written or not present at all. The operation
     includes proper fsync calls to ensure data is written to disk.
 
-    :param img: The PIL Image to save.
+    :param img: The PIL Image to save
     :type img: Image.Image
-    :param path: The destination file path where the image should be saved.
+    :param path: The destination file path where the image should be saved
     :type path: str
+    :param logger: Logger instance for recording save operations
+    :type logger: logging.Logger
     :raises Exception: If the atomic save operation fails, after cleaning up
-                       any temporary files.
+                       any temporary files
     :return: None
     :rtype: None
     """
@@ -518,13 +544,17 @@ def frame_to_pil_image(frame: Any, settings: Settings, logger: logging.Logger) -
 
     :param frame: The video frame object to convert. Expected to be an
                   `av.VideoFrame` or an object with compatible `to_image()` or
-                  `to_ndarray()` methods.
+                  `to_ndarray()` methods
     :type frame: Any
+    :param settings: Configuration settings for frame processing
+    :type settings: Settings
+    :param logger: Logger instance for recording frame conversion operations
+    :type logger: logging.Logger
     :raises ValueError: If the converted image (either via ``to_image()`` or
-                        ``to_ndarray()``) results in invalid dimensions (<= 0).
+                        ``to_ndarray()``) results in invalid dimensions (<= 0)
     :raises RuntimeError: If both ``.to_image()`` and ``.to_ndarray()`` methods
-                          fail to produce a valid image from the frame.
-    :return: A PIL Image (in RGB format) representation of the video frame.
+                          fail to produce a valid image from the frame
+    :return: A PIL Image (in RGB format) representation of the video frame
     :rtype: Image.Image
     """
     try:
@@ -611,13 +641,15 @@ def safe_parse_action(output_text: str, nav_mode: str="web", logger: Optional[lo
     type is whitelisted for the specified navigation mode. It handles both
     single actions and arrays of actions (using the first one).
 
-    :param output_text: The raw output text from the LLM to parse.
+    :param output_text: The raw output text from the LLM to parse
     :type output_text: str
     :param nav_mode: The navigation mode ('web' or 'phone') which determines
-                     the allowed action types. Defaults to 'web'.
+                     the allowed action types. Defaults to 'web'
     :type nav_mode: str
+    :param logger: Optional logger instance for recording parse errors
+    :type logger: Optional[logging.Logger]
     :return: A validated action dictionary with required keys 'action', 'value',
-             and 'position', or None if parsing/validation fails.
+             and 'position', or None if parsing/validation fails
     :rtype: Optional[Dict[str, Any]]
     """
     try:
@@ -777,9 +809,9 @@ class Signaler:
     def __init__(self, url: str, **wsopts):
         """Initialize the WebSocket signaler.
 
-        :param url: The WebSocket URL to connect to.
+        :param url: WebSocket URL to connect to
         :type url: str
-        :param wsopts: Additional WebSocket options to pass to websockets.connect().
+        :param wsopts: Additional WebSocket connection options
         :type wsopts: Any
         """
         self.url = url
@@ -961,7 +993,13 @@ class WebRTCFrameSource(FrameSource):
     """
 
     def __init__(self, settings: Settings, logger: logging.Logger) -> None:
-        """Initialize the WebRTC frame source."""
+        """Initialize the WebRTC frame source.
+
+        :param settings: Configuration settings for frame processing
+        :type settings: Settings
+        :param logger: Logger instance for recording frame operations
+        :type logger: logging.Logger
+        """
         self.image: Optional[Image.Image] = None
         self.task: Optional[asyncio.Task] = None
         self.lock = asyncio.Lock()
@@ -1197,7 +1235,7 @@ class NekoAgent:
 
     This agent connects to a Neko WebRTC server, receives video frames, processes
     them with an AI model (ShowUI-2B) to determine navigation actions, and
-    executes those actions on the remote screen. It supports both offline 
+    executes those actions on the remote screen. It supports both offline
     (single-task) and online (multi-task via chat) operation modes.
     """
 
@@ -1280,7 +1318,7 @@ class NekoAgent:
             _APP=self.nav_mode,
             _ACTION_SPACE=ACTION_SPACE_DESC[self.nav_mode],
         )
-        
+
         # Metrics server is started in main(); just placeholders here.
         self._metrics_server, self._metrics_thread = None, None
 
@@ -1297,6 +1335,11 @@ class NekoAgent:
         loop = asyncio.get_running_loop()
 
         def signal_handler(signum, frame=None):
+            """Handle shutdown signals by initiating clean shutdown.
+
+            :param signum: Signal number received
+            :param frame: Current stack frame (unused)
+            """
             sig_name = signal.Signals(signum).name
             logger.info("Received %s - initiating clean shutdown...", sig_name)
             self.shutdown.set()
@@ -1446,6 +1489,7 @@ class NekoAgent:
 
         @pc.on("iceconnectionstatechange")
         def _on_ics():
+            """Handle ICE connection state changes."""
             logger.info("iceConnectionState -> %s", pc.iceConnectionState)
             # Stop keepalive if ICE is no longer viable
             if pc.iceConnectionState in ("disconnected", "failed", "closed") and hasattr(self, "_rtcp_task"):
@@ -1455,6 +1499,7 @@ class NekoAgent:
 
         @pc.on("connectionstatechange")
         def _on_cs():
+            """Handle peer connection state changes."""
             logger.info("connectionState -> %s", pc.connectionState)
             # Optional RTCP keepalive once fully connected
             if self.settings.neko_rtcp_keepalive and pc.connectionState == "connected" and not hasattr(self, "_rtcp_task"):
@@ -2117,36 +2162,44 @@ class NekoAgent:
         pos  = action.get("position")
 
         def to_xy(norm_pt: List[float]) -> Tuple[int,int]:
+            """Convert normalized coordinates to pixel coordinates."""
             x = int(float(norm_pt[0]) * size[0])
             y = int(float(norm_pt[1]) * size[1])
             return clamp_xy(x,y,size)
 
         async def move(x:int,y:int) -> None:
+            """Move mouse cursor to coordinates."""
             await self.signaler.send({"event":"control/move","payload":{"x":x,"y":y}})
 
         async def button_press(x:int,y:int, button: str="left") -> None:
+            """Press and release mouse button at coordinates."""
             code = BUTTON_CODES.get(button, 1)
             await self.signaler.send({"event":"control/buttonpress","payload":{"x":x,"y":y,"code":code}})
 
         async def button_down(x:int,y:int, button: str="left") -> None:
+            """Press down mouse button at coordinates."""
             code = BUTTON_CODES.get(button, 1)
             await self.signaler.send({"event":"control/buttondown","payload":{"x":x,"y":y,"code":code}})
 
         async def button_up(x:int,y:int, button: str="left") -> None:
+            """Release mouse button at coordinates."""
             code = BUTTON_CODES.get(button, 1)
             await self.signaler.send({"event":"control/buttonup","payload":{"x":x,"y":y,"code":code}})
 
         async def key_once(name_or_char: str) -> None:
+            """Press and release a key."""
             ks = name_keysym(name_or_char)
             if ks:
                 await self.signaler.send({"event":"control/keypress","payload":{"keysym":ks}})
 
         async def key_down(name_or_char: str) -> None:
+            """Press down a key."""
             ks = name_keysym(name_or_char)
             if ks:
                 await self.signaler.send({"event":"control/keydown","payload":{"keysym":ks}})
 
         async def key_up(name_or_char: str) -> None:
+            """Release a key."""
             ks = name_keysym(name_or_char)
             if ks:
                 await self.signaler.send({"event":"control/keyup","payload":{"keysym":ks}})
@@ -2479,8 +2532,18 @@ class NekoAgent:
 # ----------------------
 def start_metrics_server(port: int, logger: logging.Logger) -> Tuple[Any, Any]:
     """Start Prometheus metrics server.
-    
-    Returns tuple of (server, thread) for clean shutdown.
+
+    Initializes a Prometheus HTTP server on the specified port to expose
+    application metrics. Handles both single server and server/thread tuple
+    return values from the underlying start_http_server function.
+
+    :param port: Port number to bind the metrics server to
+    :type port: int
+    :param logger: Logger instance for recording server startup status
+    :type logger: logging.Logger
+    :return: Tuple of (server, thread) for clean shutdown. Thread may be None
+             if the underlying implementation doesn't return a thread
+    :rtype: Tuple[Any, Any]
     """
     try:
         ret = start_http_server(port)
@@ -2498,7 +2561,7 @@ async def main() -> None:
     """Main entry point for the Neko agent application.
 
     This function handles command line argument parsing, configuration loading,
-    logging setup, model loading, metrics server startup, authentication 
+    logging setup, model loading, metrics server startup, authentication
     (REST login if needed), and agent initialization.
     It supports both direct WebSocket connections and REST-based login.
     Follows 12-Factor App principles with centralized configuration.
@@ -2523,10 +2586,10 @@ async def main() -> None:
     p.add_argument("--healthcheck", action="store_true", help="Validate configuration and exit")
     p.set_defaults(audio=None)  # Will use settings.audio_default if None
     args = p.parse_args()
-    
+
     # Load configuration from environment
     settings = Settings.from_env()
-    
+
     # Handle --healthcheck flag
     if args.healthcheck:
         errors = settings.validate()
@@ -2538,10 +2601,10 @@ async def main() -> None:
         else:
             print("ok")
             sys.exit(0)
-    
+
     # Setup logging
     logger = setup_logging(settings)
-    
+
     # Override log level if specified via CLI
     if args.loglevel:
         logging.getLogger().setLevel(args.loglevel.upper())
@@ -2632,7 +2695,7 @@ async def main() -> None:
         audio=args.audio,
         online=args.online,
     )
-    
+
     # Inject metrics server handles for clean shutdown
     agent._metrics_server = metrics_server
     agent._metrics_thread = metrics_thread

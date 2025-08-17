@@ -24,6 +24,7 @@ services:
       NEKO_WEBRTC_NAT1TO1: 100.98.199.38
       NEKO_SERVER_PROXY: "false"
       NEKO_DEBUG: 1
+      NEKO_CAPTURE_AUDIO_PIPELINE: "pulsesrc device=audio_output.monitor ! audio/x-raw,channels=2 ! audioconvert ! audiomixer name=mix ! queue ! opusenc ! rtpopuspay ! application/x-rtp,payload=111,encoding-name=OPUS pulsesrc device=audio_input.monitor ! audio/x-raw,channels=2 ! audioconvert ! mix."
     healthcheck:
       test: ["CMD", "curl", "-f", "http://100.98.199.38:8080"]
       interval: 10s

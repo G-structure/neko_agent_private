@@ -383,13 +383,14 @@ class ManualCLI:
     :ivar _cury: Last cursor Y used for button events.
     :vartype _cury: int
     """
-    def __init__(self, ws: str, width: int, height: int, normalized: bool, auto_host: bool, request_media: bool, base_url: Optional[str] = None, token: Optional[str] = None):
+    def __init__(self, ws: str, width: int, height: int, normalized: bool, auto_host: bool, request_media: bool, base_url: Optional[str] = None, token: Optional[str] = None, audio: bool = True):
         self.ws_url = ws
         self.width = width
         self.height = height
         self.normalized = normalized
         self.auto_host = auto_host
         self.request_media = request_media
+        self.audio = audio
         self.base_url = base_url
         self.token = token
         self.signaler: Optional[Signaler] = None
@@ -467,7 +468,8 @@ class ManualCLI:
             try:
                 # Initial requests after (re)connect
                 if self.request_media:
-                    await self._safe_send({"event": "signal/request", "payload": {"video": {}, "audio": {}}})
+                    audio_payload = {} if self.audio else {"disabled": True}
+                    await self._safe_send({"event": "signal/request", "payload": {"video": {}, "audio": audio_payload}})
                 if self.auto_host:
                     await self._safe_send({"event": "control/request"})
                 
@@ -573,8 +575,16 @@ class ManualCLI:
             else:
                 print("usage: key <KeyName>")
             return
-        if cmd in ("copy", "paste", "cut", "select_all"):
+        if cmd in ("copy", "cut", "select_all"):
             await self._safe_send({"event": f"control/{cmd}"})
+            return
+        if cmd == "paste":
+            # Paste supports optional text argument
+            if rest:
+                text = " ".join(rest)
+                await self._safe_send({"event": "control/paste", "payload": {"text": text}})
+            else:
+                await self._safe_send({"event": "control/paste", "payload": {"text": ""}})
             return
         if cmd == "scroll":
             await self._handle_scroll(rest)
@@ -583,10 +593,16 @@ class ManualCLI:
             await self._handle_swipe(rest)
             return
         if cmd == "force-take":
-            await self._safe_send({"event": "admin/control"})
+            if not self.session_id:
+                print("\033[91mError: No session ID available. Connect first.\033[0m")
+                return
+            await self._safe_send({"event": "admin/control", "payload": {"id": self.session_id}})
             return
         if cmd == "force-release":
-            await self._safe_send({"event": "admin/release"})
+            if not self.session_id:
+                print("\033[91mError: No session ID available. Connect first.\033[0m")
+                return
+            await self._safe_send({"event": "admin/release", "payload": {"id": self.session_id}})
             return
         if cmd == "kick":
             await self._handle_kick(rest)
@@ -621,7 +637,8 @@ class ManualCLI:
   \033[92mtext "some text"\033[0m              Type text at the current cursor focus.
   \033[92menter\033[0m                         Press the Enter/Return key.
   \033[92mkey <KeyName>\033[0m                Press a specific key by name (e.g., Escape, F5, Control).
-  \033[92mcopy | paste | cut | select_all\033[0m Send dedicated clipboard/selection commands.
+  \033[92mcopy | cut | select_all\033[0m      Send dedicated clipboard/selection commands.
+  \033[92mpaste [text]\033[0m                 Paste from clipboard, or paste specific text if provided.
 
   \033[93mscroll <dir> [N]\033[0m             Scroll in a direction (up, down, left, right) N times.
   \033[93mswipe x1 y1 x2 y2\033[0m            Perform a mouse drag gesture from (x1,y1) to (x2,y2).
@@ -804,16 +821,8 @@ class ManualCLI:
 
                 # Heartbeat reply (kept here so it survives reconnects).
                 if ev == "system/heartbeat":
-                    # Send heartbeat and flush immediately to avoid disconnects
+                    # Send heartbeat response to prevent disconnection
                     await self._safe_send({"event": "client/heartbeat"})
-                    # Force flush by sending a no-op message with empty payload
-                    # to ensure the send queue is processed promptly
-                    if self.signaler and self.signaler._sendq:
-                        try:
-                            # Put a no-op message and immediately get it to flush send queue
-                            await self.signaler._sendq.put({"event": "client/noop", "payload": {}})
-                        except Exception:
-                            pass
                     continue
 
                 # Log server events to file instead of CLI
@@ -841,6 +850,15 @@ class ManualCLI:
             if "width" in size and "height" in size:
                 self.width, self.height = int(size["width"]), int(size["height"])
                 logger.info("Initial screen size set to %dx%d", self.width, self.height)
+        
+        # Check server settings for restrictions
+        if (settings := payload.get("settings")) and isinstance(settings, dict):
+            if settings.get("locked_controls"):
+                logger.warning("Server has locked controls - admin privileges may be required")
+            if settings.get("private_mode"):
+                logger.warning("Server is in private mode")
+            if settings.get("control_protection"):
+                logger.info("Server has control protection enabled")
 
     def _handle_screen_updated(self, payload: dict) -> None:
         """Apply screen size updates from the server."""
@@ -911,6 +929,11 @@ class ManualCLI:
         def on_conn_change() -> None:
             logger.info("Peer connection state is %s", self.pc.connectionState)
 
+        @self.pc.on("track")
+        def on_track(track) -> None:
+            logger.info("Received track: kind=%s id=%s", track.kind, getattr(track, "id", "unknown"))
+            # Manual CLI doesn't process media streams, just log the track
+
         @self.pc.on("icecandidate")
         async def on_cand(cand: Optional[RTCIceCandidate]) -> None:
             if cand:
@@ -978,6 +1001,7 @@ async def main() -> None:
     ap.add_argument("--size", default=os.environ.get("NEKO_SIZE", "1280x720"), help="Virtual screen size for scaling, e.g., 1920x1080.")
     ap.add_argument("--no-auto-host", action="store_true", help="Do not automatically request host control.")
     ap.add_argument("--no-media", action="store_true", help="Do not perform WebRTC signaling (may break control).")
+    ap.add_argument("--no-audio", action="store_true", help="Disable audio streaming.")
     args = ap.parse_args()
 
     ws_url = args.ws
@@ -1005,7 +1029,7 @@ async def main() -> None:
     cli = ManualCLI(
         ws=ws_url, width=w, height=h, normalized=args.norm,
         auto_host=not args.no_auto_host, request_media=not args.no_media,
-        base_url=base_url, token=token
+        audio=not args.no_audio, base_url=base_url, token=token
     )
     await cli.start()
 

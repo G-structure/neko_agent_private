@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-src/yap.py — Neko WebRTC TTS broadcaster (12-factor)
+src/yap.py — Neko WebRTC TTS broadcaster
 
 What it does
 ------------
@@ -21,7 +21,6 @@ Dependencies
 ------------
 - aiortc, av (PyAV), websockets, numpy
 - F5-TTS: https://github.com/SWivid/F5-TTS
-  (imports: from f5_tts.infer.api import F5TTS, from f5_tts.infer.utils_infer import remove_silence_for_generated_wav)
 - Optional resampling backends (first that imports will be used):
   - torchaudio  OR  scipy.signal.resample_poly  OR fallback (linear)
 
@@ -525,6 +524,10 @@ class PCMQueue:
             else:
                 pcm_i16 = np.repeat(pcm_i16, 2, axis=1)[:, :2]
 
+        has_audio = np.any(pcm_i16 != 0)
+        if has_audio:
+            print(f"[DEBUG] PCMQueue: received {len(pcm_i16)} samples with audio data")
+
         with self._cv:
             if len(self._buf) == 0:
                 self._buf = pcm_i16.copy()
@@ -565,6 +568,9 @@ class YAPAudioTrack(MediaStreamTrack):
 
     async def recv(self) -> av.AudioFrame:
         samples = self.q.pull(self.frame_samples)  # (N, C) int16
+        has_audio = np.any(samples != 0)
+        if has_audio:
+            print(f"[DEBUG] YAPAudioTrack: pulling {len(samples)} samples with audio data (non-zero)")
         layout = "mono" if samples.shape[1] == 1 else "stereo"
         # Reshape for packed format: (N, C) -> (1, N*C) with interleaved channels
         packed_samples = samples.reshape(1, -1)
@@ -594,7 +600,7 @@ class F5Synth:
     def infer(self, ref_audio: str, ref_text: Optional[str], text: str) -> Tuple[np.ndarray, int]:
         """Return mono float32 wave in [-1,1] and sr."""
         wav, sr, _meta = self.f5.infer(
-            ref_audio, ref_text, text, file_wave=False, remove_silence=True
+            ref_audio, ref_text, text, remove_silence=True
         )
         w = np.array(wav, dtype=np.float32)
         if w.ndim == 1:
@@ -741,7 +747,9 @@ class TTSPipeline:
                     continue
                 async with self._lock:
                     out = self._splice_with_carry(wave_f32)
-                    self.q.push(float_to_int16(out))
+                    pcm_data = float_to_int16(out)
+                    self._logger.debug("Pushing %d samples to PCM queue (%.2fs)", len(pcm_data), len(pcm_data) / self.sr_out)
+                    self.q.push(pcm_data)
                 next_idx += 1
 
         # drain the rest
@@ -756,13 +764,17 @@ class TTSPipeline:
                 continue
             async with self._lock:
                 out = self._splice_with_carry(wave_f32)
-                self.q.push(float_to_int16(out))
+                pcm_data = float_to_int16(out)
+                self._logger.debug("Pushing %d samples to PCM queue (%.2fs)", len(pcm_data), len(pcm_data) / self.sr_out)
+                self.q.push(pcm_data)
             next_idx += 1
 
         if flush_end:
             async with self._lock:
                 if self._carry.size:
-                    self.q.push(float_to_int16(self._carry))
+                    pcm_data = float_to_int16(self._carry)
+                    self._logger.debug("Flushing final %d samples to PCM queue (%.2fs)", len(pcm_data), len(pcm_data) / self.sr_out)
+                    self.q.push(pcm_data)
                     self._carry = np.zeros((0, self.ch_out), dtype=np.float32)
 
     @staticmethod
@@ -935,7 +947,7 @@ class YapApp:
         await self.signaler.connect()
 
         # Request media (audio send on, video disabled)
-        await self.signaler.send({"event": "signal/request", "payload": {"video": {"disabled": True}, "audio": {}}})
+        await self.signaler.send({"event": "signal/request", "payload": {"video": {"disabled": True}, "audio": {"disabled": False}}})
 
         # Wait for offer/provide and set up RTC
         offer = None

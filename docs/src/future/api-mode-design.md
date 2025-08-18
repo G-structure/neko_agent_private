@@ -30,44 +30,48 @@ The current Neko Agent is a WebRTC-based GUI automation system with the followin
 
 ### 1. System Overview
 
-```
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│   Load Balancer │────│   API Gateway   │────│  Agent Manager  │
-│   (Kubernetes)  │    │   (FastAPI)     │    │   (Orchestrator)│
-└─────────────────┘    └─────────────────┘    └─────────────────┘
-                                 │                       │
-                                 │                       │
-                        ┌─────────────────┐    ┌─────────────────┐
-                        │  Task Queue     │    │  Agent Pods     │
-                        │  (Redis/RQ)     │    │  Multi-Container│
-                        └─────────────────┘    └─────────────────┘
-                                 │                       │
-                                 │                       │
-                        ┌─────────────────┐    ┌─────────────────┐
-                        │  Neko Instances │    │  GPU Resources  │
-                        │  (Chrome/Edge)  │    │  (CUDA/MIG)     │
-                        └─────────────────┘    └─────────────────┘
-                                                         │
-                                                         │
-                                        ┌─────────────────────────┐
-                                        │     Agent Pod Layout    │
-                                        │                         │
-                                        │ ┌─────────────────────┐ │
-                                        │ │   Neko Agent API    │ │
-                                        │ │   (Core Automation) │ │
-                                        │ └─────────────────────┘ │
-                                        │ ┌─────────────────────┐ │
-                                        │ │  Capture Sidecar    │ │
-                                        │ │ (Training Data MDS) │ │
-                                        │ └─────────────────────┘ │
-                                        │ ┌─────────────────────┐ │
-                                        │ │   TTS Sidecar       │ │
-                                        │ │ (F5-TTS + WebRTC)   │ │
-                                        │ └─────────────────────┘ │
-                                        │                         │
-                                        │ Shared: GPU, Storage,   │
-                                        │ Voices, Network         │
-                                        └─────────────────────────┘
+```mermaid
+graph TB
+    subgraph "Infrastructure Layer"
+        LB[Load Balancer<br/>Kubernetes]
+        GW[API Gateway<br/>FastAPI]
+        AM[Agent Manager<br/>Orchestrator]
+    end
+    
+    subgraph "Processing Layer"
+        TQ[Task Queue<br/>Redis/RQ]
+        AP[Agent Pods<br/>Multi-Container]
+    end
+    
+    subgraph "Execution Layer"
+        NI[Neko Instances<br/>Chrome/Edge]
+        GPU[GPU Resources<br/>CUDA/MIG]
+    end
+    
+    subgraph "Agent Pod Layout"
+        subgraph "Pod Components"
+            NA[Neko Agent API<br/>Core Automation]
+            CS[Capture Sidecar<br/>Training Data MDS]
+            TS[TTS Sidecar<br/>F5-TTS + WebRTC]
+        end
+        SR[Shared Resources:<br/>GPU, Storage, Voices, Network]
+    end
+    
+    LB --> GW
+    GW --> AM
+    GW --> TQ
+    AM --> AP
+    TQ --> AP
+    AP --> NI
+    AP --> GPU
+    GPU --> AP
+    
+    AP -.-> NA
+    AP -.-> CS
+    AP -.-> TS
+    NA --- SR
+    CS --- SR
+    TS --- SR
 ```
 
 ### 2. Core Components

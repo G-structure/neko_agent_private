@@ -256,6 +256,32 @@ PY
               echo "[gpu-opt] TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
             '';
           };
+
+          docs = pkgs.mkShell {
+            buildInputs = commonSystemPackages ++ [
+              pkgs.mdbook
+              pkgs.mdbook-mermaid
+              pkgs.mdbook-linkcheck
+              pkgs.mdbook-toc
+              pkgs.nodejs_20
+              pkgs.nodePackages.npm
+              (pkgs.python3.withPackages (ps: with ps; [
+                sphinx
+                sphinx-rtd-theme
+                myst-parser
+              ]))
+            ];
+            shellHook = ''
+              ${loadDotenv}
+              echo "📚 Neko Agent Documentation Environment"
+              echo "Commands:"
+              echo "  mdbook serve --open   - Start dev server (from docs/)"
+              echo "  mdbook build          - Build static docs"
+              echo "  mdbook test           - Test documentation"
+              echo ""
+              ${npmAITools}
+            '';
+          };
         }
       );
     in
@@ -389,6 +415,54 @@ PY
             nix build .#neko-agent-docker-generic
             nix build .#neko-agent-docker-opt
             echo "Images built."
+          '');
+        };
+
+      # Documentation apps
+      apps.x86_64-linux.docs-build =
+        let
+          pkgs-app = import nixpkgs { system = "x86_64-linux"; };
+        in
+        {
+          type = "app";
+          program = toString (pkgs-app.writeShellScript "docs-build" ''
+            set -euo pipefail
+            cd docs
+            export PATH=${pkgs-app.mdbook}/bin:${pkgs-app.mdbook-mermaid}/bin:${pkgs-app.mdbook-linkcheck}/bin:${pkgs-app.mdbook-toc}/bin:$PATH
+            ${pkgs-app.mdbook}/bin/mdbook build
+            echo "📚 Documentation built in docs/book/"
+          '');
+        };
+
+      apps.x86_64-linux.docs-serve =
+        let
+          pkgs-app = import nixpkgs { system = "x86_64-linux"; };
+        in
+        {
+          type = "app";
+          program = toString (pkgs-app.writeShellScript "docs-serve" ''
+            set -euo pipefail
+            cd docs
+            echo "📚 Starting documentation server at http://localhost:3000"
+            echo "📝 Edit files in docs/src/ for live reload"
+            export PATH=${pkgs-app.mdbook}/bin:${pkgs-app.mdbook-mermaid}/bin:${pkgs-app.mdbook-linkcheck}/bin:${pkgs-app.mdbook-toc}/bin:$PATH
+            ${pkgs-app.mdbook}/bin/mdbook serve --hostname 0.0.0.0 --port 3000 --open
+          '');
+        };
+
+      apps.x86_64-linux.docs-check =
+        let
+          pkgs-app = import nixpkgs { system = "x86_64-linux"; };
+        in
+        {
+          type = "app";
+          program = toString (pkgs-app.writeShellScript "docs-check" ''
+            set -euo pipefail
+            cd docs
+            echo "🔍 Checking documentation links and content..."
+            export PATH=${pkgs-app.mdbook}/bin:${pkgs-app.mdbook-mermaid}/bin:${pkgs-app.mdbook-linkcheck}/bin:${pkgs-app.mdbook-toc}/bin:$PATH
+            ${pkgs-app.mdbook}/bin/mdbook test
+            echo "✅ Documentation validation complete"
           '');
         };
     };

@@ -5,3 +5,8 @@ tmp/*
 src/*.egg-info
 .npm-global
 src/__pycache__
+deps/*
+data/*
+voices/*
+result
+docs/book/*

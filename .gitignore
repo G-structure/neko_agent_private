@@ -10,3 +10,9 @@ data/*
 voices/*
 result
 docs/book/*
+tmp
+docs/book
+voices
+deps
+.venv
+.claude

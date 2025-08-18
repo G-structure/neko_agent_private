@@ -158,3 +158,21 @@ docker-run-optimized:
 # Build all images using Nix app
 build-images:
     nix run .#build-images
+
+# === Finetuning ===
+
+# Train on captured MDS episodes (uses .env)
+train:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{justfile_directory()}}"
+    if [ -f .env ]; then set -a; source .env; set +a; fi
+    python src/train.py
+
+# Train with uv runner (loads .env)
+uv-train:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{justfile_directory()}}"
+    if [ -f .env ]; then set -a; source .env; set +a; fi
+    uv run src/train.py
